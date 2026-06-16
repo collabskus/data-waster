@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -25,6 +25,17 @@
   <meta property="twitter:description" content="The fastest and the most efficient way to waste your valuable mobile data">
   <meta property="twitter:image" content="https://hletrd.github.io/data-waster/og-image.jpg">
 
+  <!-- Set Bootstrap's colour mode from the OS preference before first paint to avoid a flash. -->
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const media = window.matchMedia('(prefers-color-scheme: dark)');
+      const apply = () => root.setAttribute('data-bs-theme', media.matches ? 'dark' : 'light');
+      apply();
+      media.addEventListener('change', apply);
+    })();
+  </script>
+
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.6/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-4Q6Gf2aSP4eDXB8Miphtr37CMZZQ5oXLH2yaXMJ2w8e2ZtHTl7GptT4jmndRuHDT" crossorigin="anonymous">
 
   <style>
@@ -40,40 +51,36 @@
     .form-control {
       text-align: right;
     }
-    #uploadProgress, #downloadProgress {
+    #downloadProgress,
+    #uploadProgress {
       height: 5px;
       transition: width 0.1s ease;
+    }
+    .stat-tile {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 0.15rem;
+    }
+    .stat-value {
+      font-size: clamp(1.15rem, 4vw, 1.6rem);
+      font-weight: 700;
+      line-height: 1.1;
+      overflow-wrap: anywhere;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat-label {
+      font-size: 0.78rem;
     }
     @media (max-width: 768px) {
       #title {
         font-size: 2.5rem;
       }
     }
-    @media (prefers-color-scheme: dark) {
-      body {
-        background-color: #121212;
-        color: #e1e1e1;
-      }
-      .bg-body-tertiary {
-        background-color: #242424 !important;
-      }
-      .text-body-secondary {
-        color: #adb5bd !important;
-      }
-      .form-control {
-        background-color: #333;
-        color: #e1e1e1;
-        border-color: #444;
-      }
-      .form-control:focus {
-        background-color: #333;
-        color: #e1e1e1;
-      }
-      .border-top {
-        border-color: #444 !important;
-      }
-      .text-muted {
-        color: #adb5bd !important;
+    @media (prefers-reduced-motion: reduce) {
+      #downloadProgress,
+      #uploadProgress {
+        transition: none;
       }
     }
   </style>
@@ -104,6 +111,8 @@
 </head>
 <body>
   <div class="container py-2 py-md-4">
+
+    <!-- Controls + live session -->
     <div class="p-3 p-md-5 mb-4 bg-body-tertiary rounded-3">
       <div class="container-fluid py-2 py-md-3">
         <h1 class="display-5 fw-bold" id="title">Data waster</h1>
@@ -144,7 +153,8 @@
           </div>
         </div>
 
-        <div class="row mb-2">
+        <!-- Stacked progress -->
+        <div class="row mb-3">
           <div class="col-12">
             <div class="progress-stacked" style="height: 8px;">
               <div class="progress h-100" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" style="width: 0%">
@@ -157,54 +167,85 @@
           </div>
         </div>
 
-        <div class="row mb-4">
-          <div class="col-12 mb-2">
-            <div class="d-flex justify-content-between align-items-center">
-              <div>
-                <span class="value-number" id="totalBytesProcessed">0</span>
-                <span id="totalProgressLabel">MB total</span>
-              </div>
-              <div class="text-end">
-                <span class="value-number" id="totalTransferSpeed">0</span>
-                <span id="totalSpeedLabel">MB/sec</span>
-              </div>
+        <!-- Headline stats -->
+        <div class="row g-2 g-md-3 mb-2 mb-md-3 text-center">
+          <div class="col-4">
+            <div class="stat-tile border rounded-3 p-2 p-md-3 h-100 bg-body">
+              <span class="stat-value value-number" id="elapsedTime">0.0s</span>
+              <span class="stat-label text-body-secondary" id="elapsedLabel">Elapsed</span>
             </div>
           </div>
-          <div class="col-md-6">
-            <div class="d-flex align-items-center">
-              <div class="me-2">
-                <svg width="12" height="12"><rect width="12" height="12" style="fill:#0d6efd" /></svg>
-              </div>
-              <div>
-                <span class="value-number" id="bytesDownloaded">0</span>
-                <span id="downloadProgressLabel">MB downloaded</span>
-              </div>
+          <div class="col-4">
+            <div class="stat-tile border rounded-3 p-2 p-md-3 h-100 bg-body">
+              <span class="stat-value value-number" id="totalBytesProcessed">0</span>
+              <span class="stat-label text-body-secondary" id="totalProgressLabel">MB total</span>
             </div>
           </div>
-          <div class="col-md-6 text-md-end">
-            <div class="d-flex align-items-center justify-content-md-end">
-              <div class="me-2">
-                <svg width="12" height="12"><rect width="12" height="12" style="fill:#198754" /></svg>
-              </div>
-              <div>
-                <span class="value-number" id="bytesUploaded">0</span>
-                <span id="uploadProgressLabel">MB uploaded</span>
-              </div>
+          <div class="col-4">
+            <div class="stat-tile border rounded-3 p-2 p-md-3 h-100 bg-body">
+              <span class="stat-value value-number" id="totalTransferSpeed">0</span>
+              <span class="stat-label text-body-secondary" id="totalSpeedLabel">MB/sec</span>
             </div>
           </div>
         </div>
 
-        <div class="row">
+        <!-- Download / upload split -->
+        <div class="row g-2 g-md-3 mb-3 text-center">
+          <div class="col-6">
+            <div class="stat-tile border rounded-3 p-2 p-md-3 h-100 bg-body">
+              <span class="stat-value value-number">
+                <svg width="10" height="10" class="me-1" aria-hidden="true"><rect width="10" height="10" style="fill:#0d6efd"></rect></svg><span id="bytesDownloaded">0</span>
+              </span>
+              <span class="stat-label text-body-secondary" id="downloadProgressLabel">MB downloaded</span>
+            </div>
+          </div>
+          <div class="col-6">
+            <div class="stat-tile border rounded-3 p-2 p-md-3 h-100 bg-body">
+              <span class="stat-value value-number">
+                <svg width="10" height="10" class="me-1" aria-hidden="true"><rect width="10" height="10" style="fill:#198754"></rect></svg><span id="bytesUploaded">0</span>
+              </span>
+              <span class="stat-label text-body-secondary" id="uploadProgressLabel">MB uploaded</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Start / finish clock -->
+        <div class="row g-2 small text-body-secondary">
+          <div class="col-6 col-sm-auto">
+            <span id="startedLabel">Started</span>: <span class="fw-semibold" id="startedTime">—</span>
+          </div>
+          <div class="col-6 col-sm-auto">
+            <span id="finishedLabel">Finished</span>: <span class="fw-semibold" id="finishedTime">—</span>
+          </div>
+        </div>
+
+        <div class="row mt-2">
           <div class="col-12">
             <p id="statusMessage" class="text-warning"></p>
           </div>
         </div>
-
-        <footer class="pt-3 mt-4 text-body-secondary border-top">
-          Created &amp; maintained by HLETRD
-        </footer>
       </div>
     </div>
+
+    <!-- History -->
+    <div class="p-3 p-md-5 mb-4 bg-body-tertiary rounded-3">
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <h2 class="h4 mb-0">
+          <span id="historyTitle">Test history</span>
+          <span class="badge text-bg-secondary align-middle" id="historyCount">0</span>
+        </h2>
+        <button type="button" class="btn btn-outline-danger btn-sm" id="clearHistoryButton">
+          <span id="clearHistoryLabel">Clear history</span>
+        </button>
+      </div>
+      <p class="text-body-secondary mb-0" id="historyEmpty">No tests recorded yet. Run a test to see results here.</p>
+      <div class="row row-cols-1 row-cols-sm-2 row-cols-lg-3 g-3" id="historyContainer"></div>
+      <p class="small text-warning mt-3 mb-0" id="storageNote"></p>
+    </div>
+
+    <footer class="pt-3 mb-4 text-body-secondary border-top">
+      Created &amp; maintained by HLETRD
+    </footer>
   </div>
 </body>
 </html>

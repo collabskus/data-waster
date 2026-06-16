@@ -14,5 +14,22 @@
   "toggleHint": "Select at least one direction",
   "invalidSizeError": "Please enter a valid data size.",
   "slowNetworkWarning": "Your network is not fast enough to efficiently waste your data.",
-  "completionMessage": "Completed {mode} of {size} MB"
+  "completionMessage": "Completed {mode} of {size} MB",
+  "elapsedLabel": "Elapsed",
+  "startedLabel": "Started",
+  "finishedLabel": "Finished",
+  "historyTitle": "Test history",
+  "clearHistoryButton": "Clear history",
+  "historyEmpty": "No tests recorded yet. Run a test to see results here.",
+  "cardDuration": "Duration",
+  "cardAvgSpeed": "Avg speed",
+  "cardTotal": "Total",
+  "cardTarget": "Target",
+  "cardDownloaded": "Downloaded",
+  "cardUploaded": "Uploaded",
+  "cardConnections": "Connections",
+  "statusCompleted": "Completed",
+  "statusStopped": "Stopped",
+  "clearConfirm": "Clear all recorded history? This cannot be undone.",
+  "storageUnavailable": "History could not be saved — storage may be full or disabled. Results will be lost on refresh."
 }

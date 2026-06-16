@@ -1,644 +1,1038 @@
-class DataWaster {
-  /** @type {boolean} */
-  #running = false;
+(function () {
+  'use strict';
 
-  /** @type {boolean} */
-  #isDownloadMode = true;
-
-  /** @type {boolean} */
-  #isUploadMode = false;
-
-  /** @type {number} */
-  #bytesDownloaded = 0;
-
-  /** @type {number} */
-  #bytesUploaded = 0;
-
-  /** @type {number} */
-  #startTime = 0;
-
-  /** @type {number} */
-  #targetSize = 0;
-
-  /** @type {number} */
-  #threadCount = 8;
-
-  /** @type {AbortController[]} */
-  #downloadControllers = [];
-
-  /** @type {AbortController[]} */
-  #uploadControllers = [];
-
-  /** @type {string} */
-  #downloadFile = './data-waste.bin';
-
-  /** @type {string} */
-  #uploadEndpoint = './wastebin.html';
-
-  /** @type {number} */
-  #chunkSize = 100 * 1024 * 1024;
-
-  /** @type {number} */
-  #MB = 1048576;
-
-  /** @type {number} */
-  #updateInterval = null;
-
-  /** @type {object} */
-  #lang = {};
-
-  /** @type {number} */
-  #operationStartTime = 0;
-
-  /** @type {boolean} */
-  #firstResponseReceived = false;
-
-  constructor() {
-    this.threadCountInput = document.getElementById('threadCount');
-    this.threadValueDisplay = document.getElementById('threadValue');
-    this.startButton = document.getElementById('startButton');
-    this.dataSizeInput = document.getElementById('dataSize');
-    this.downloadOption = document.getElementById('downloadOption');
-    this.uploadOption = document.getElementById('uploadOption');
-
-    this.totalBytesProcessedElement = document.getElementById('totalBytesProcessed');
-    this.bytesDownloadedElement = document.getElementById('bytesDownloaded');
-    this.bytesUploadedElement = document.getElementById('bytesUploaded');
-    this.totalTransferSpeedElement = document.getElementById('totalTransferSpeed');
-
-    this.downloadProgressBar = document.getElementById('downloadProgress');
-    this.uploadProgressBar = document.getElementById('uploadProgress');
-    this.statusMessage = document.getElementById('statusMessage');
-
-    this.startButton.addEventListener('click', () => this.toggleOperation());
-    this.threadCountInput.addEventListener('input', () => this.updateThreadValue());
-    this.downloadOption.addEventListener('click', () => this.toggleDownloadOption());
-    this.uploadOption.addEventListener('click', () => this.toggleUploadOption());
-
-    this.updateThreadValue();
-    this.updateStartButtonState();
-    this.loadLanguage().then(() => this.applyLanguage());
-  }
-
-  async loadLanguage() {
-    const langCode = navigator.language.startsWith('ko') ? 'ko' : 'en';
-
-    try {
-      const response = await fetch(`./langs-${langCode}.json`);
-      if (!response.ok) throw new Error('Failed to load language file');
-      this.#lang = await response.json();
-    } catch (error) {
-      console.error('Error loading language file:', error);
-      try {
-        const fallbackResponse = await fetch('./langs-en.json');
-        this.#lang = await fallbackResponse.json();
-      } catch (e) {
-        console.error('Could not load fallback language file:', e);
+  /**
+   * Minimal DOM builder so history cards can be assembled without innerHTML.
+   * @param {string} tag
+   * @param {{ class?: string, text?: string, attrs?: Record<string, string>, children?: Array<Node|null> }} [options]
+   * @returns {HTMLElement}
+   */
+  function el(tag, options = {}) {
+    const node = document.createElement(tag);
+    if (options.class) node.className = options.class;
+    if (options.text != null) node.textContent = options.text;
+    if (options.attrs) {
+      for (const [key, value] of Object.entries(options.attrs)) {
+        node.setAttribute(key, value);
       }
     }
-  }
-
-  applyLanguage() {
-    const elementsToTranslate = {
-      'title': 'title',
-      'desc': 'desc',
-      'downloadLabel': 'downloadLabel',
-      'uploadLabel': 'uploadLabel',
-      'sizeLabel': 'sizeLabel',
-      'threadLabel': 'threadLabel',
-      'downloadProgressLabel': 'downloadProgressLabel',
-      'uploadProgressLabel': 'uploadProgressLabel',
-      'totalProgressLabel': 'totalProgressLabel',
-      'totalSpeedLabel': 'totalSpeedLabel',
-      'toggleHint': 'toggleHint'
-    };
-
-    Object.entries(elementsToTranslate).forEach(([key, id]) => {
-      const element = document.getElementById(id);
-      if (element && this.#lang[key]) {
-        element.textContent = this.#lang[key];
+    if (options.children) {
+      for (const child of options.children) {
+        if (child) node.appendChild(child);
       }
-    });
-
-    if (this.startButton && this.#lang.startButton) {
-      this.startButton.textContent = this.#lang.startButton;
     }
+    return node;
   }
 
-  updateThreadValue() {
-    this.#threadCount = parseInt(this.threadCountInput.value);
-    this.threadValueDisplay.textContent = this.#threadCount;
-  }
+  /**
+   * Crash-safe localStorage wrapper using a two-phase (staging -> main) commit.
+   *
+   * Every value is wrapped with a checksum. A write first lands in a staging
+   * slot and is read back to confirm it round-tripped; only then is it promoted
+   * to the main slot, and the staging slot is cleared. On read, a slot whose
+   * checksum does not match is treated as corrupt and skipped, so we always fall
+   * back to the last fully committed copy. This guarantees the stored history is
+   * never left half-written or unparseable.
+   */
+  class TwoPhaseStore {
+    #mainKey;
+    #stagingKey;
 
-  updateStartButtonState() {
-    const isDownloadActive = this.downloadOption.getAttribute('data-active') === 'true';
-    const isUploadActive = this.uploadOption.getAttribute('data-active') === 'true';
-    const anySelected = isDownloadActive || isUploadActive;
-    this.startButton.disabled = !anySelected;
-  }
-
-  toggleOperation() {
-    if (this.#running) {
-      this.stop();
-    } else {
-      this.start();
-    }
-  }
-
-  start() {
-    const isDownloadActive = this.downloadOption.getAttribute('data-active') === 'true';
-    const isUploadActive = this.uploadOption.getAttribute('data-active') === 'true';
-
-    if (!isDownloadActive && !isUploadActive) {
-      this.statusMessage.textContent = 'Please select at least one operation (Download or Upload)';
-      this.statusMessage.className = 'text-warning';
-      return;
+    constructor(namespace) {
+      this.#mainKey = `${namespace}:main`;
+      this.#stagingKey = `${namespace}:staging`;
     }
 
-    this.#bytesDownloaded = 0;
-    this.#bytesUploaded = 0;
-    this.#downloadControllers = [];
-    this.#uploadControllers = [];
-    this.#firstResponseReceived = false;
-    this.#operationStartTime = Date.now();
-
-    this.#isDownloadMode = isDownloadActive;
-    this.#isUploadMode = isUploadActive;
-    this.#targetSize = parseInt(this.dataSizeInput.value) * this.#MB;
-
-    const isInfiniteMode = this.#targetSize === 0;
-
-    if (!isInfiniteMode && (isNaN(this.#targetSize) || this.#targetSize < 0)) {
-      this.statusMessage.textContent = this.#lang.invalidSizeError || 'Please enter a valid data size greater than 0 MB';
-      return;
-    }
-
-    if (isInfiniteMode) {
-      this.statusMessage.textContent = 'Running in infinite mode. Data waster will run until manually stopped.';
-      this.statusMessage.className = 'text-info';
-    } else {
-      this.statusMessage.textContent = '';
-      this.statusMessage.className = 'text-warning';
-    }
-
-    this.startButton.textContent = this.#lang.stopButton || 'Stop';
-    this.dataSizeInput.disabled = true;
-    this.downloadOption.disabled = true;
-    this.uploadOption.disabled = true;
-    this.threadCountInput.disabled = true;
-    this.#running = true;
-    this.#startTime = Date.now();
-    this.updateUI();
-
-    this.#updateInterval = setInterval(() => this.updateUI(), 50);
-
-    if (this.#isDownloadMode) {
-      this.startDownload();
-    }
-
-    if (this.#isUploadMode) {
-      this.startUpload();
-    }
-  }
-
-  stop() {
-    this.#running = false;
-
-    this.#downloadControllers.forEach(controller => controller?.abort());
-    this.#uploadControllers.forEach(controller => controller?.abort());
-
-    this.startButton.textContent = this.#lang.startButton || 'Start';
-    this.dataSizeInput.disabled = false;
-    this.downloadOption.disabled = false;
-    this.uploadOption.disabled = false;
-    this.threadCountInput.disabled = false;
-
-    this.updateUI();
-
-    if (this.#updateInterval) {
-      clearInterval(this.#updateInterval);
-      this.#updateInterval = null;
-    }
-  }
-
-  startDownload() {
-    const threadsToUse = this.#isUploadMode ? Math.floor(this.#threadCount / 2) : this.#threadCount;
-
-    this.getFileSize().then(fileSize => {
-      let sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
-
-      if (fileSize > 0 && fileSize < this.#targetSize) {
-        sizePerThread = Math.ceil(fileSize / threadsToUse);
+    // Fast, non-cryptographic checksum (FNV-1a, 32-bit) returned as hex.
+    static #checksum(text) {
+      let hash = 0x811c9dc5;
+      for (let i = 0; i < text.length; i++) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193);
       }
+      return (hash >>> 0).toString(16).padStart(8, '0');
+    }
 
-      const ranges = Array.from({ length: threadsToUse }, (_, i) => {
-        const start = i * sizePerThread;
-        const end = Math.min(start + sizePerThread - 1, fileSize > 0 ? fileSize - 1 : this.#targetSize - 1);
-        return start < (fileSize > 0 ? fileSize : this.#targetSize) ? { start, end } : null;
-      }).filter(Boolean);
-
-      ranges.forEach((range, index) => {
-        this.downloadChunk(index, range.start, range.end);
+    static #wrap(value) {
+      const data = JSON.stringify(value);
+      return JSON.stringify({
+        checksum: TwoPhaseStore.#checksum(data),
+        savedAt: Date.now(),
+        data
       });
-    }).catch(() => {
-      const sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
+    }
 
-      const ranges = Array.from({ length: threadsToUse }, (_, i) => {
-        const start = i * sizePerThread;
-        const end = Math.min(start + sizePerThread - 1, this.#targetSize - 1);
-        return start < this.#targetSize ? { start, end } : null;
-      }).filter(Boolean);
+    static #unwrap(raw) {
+      if (!raw) return undefined;
 
-      ranges.forEach((range, index) => {
-        this.downloadChunk(index, range.start, range.end);
-      });
-    });
-  }
-
-  async downloadChunk(threadId, start, end) {
-    if (!this.#running) return;
-
-    const controller = new AbortController();
-    this.#downloadControllers[threadId] = controller;
-
-    while (this.#running && !this.isComplete()) {
+      let envelope;
       try {
-        const url = `${this.#downloadFile}?t=${Date.now()}-${Math.random()}`;
+        envelope = JSON.parse(raw);
+      } catch {
+        return undefined;
+      }
 
-        const response = await fetch(url, {
-          headers: {
-            'Range': `bytes=${start}-${end}`,
-            'Accept-Encoding': 'identity'
-          },
-          signal: controller.signal
-        });
+      if (!envelope || typeof envelope.data !== 'string' || typeof envelope.checksum !== 'string') {
+        return undefined;
+      }
 
-        this.#firstResponseReceived = true;
+      if (TwoPhaseStore.#checksum(envelope.data) !== envelope.checksum) {
+        return undefined; // corrupted slot
+      }
 
-        if (response.status === 416) {
-          console.log(`Range request not satisfiable (file size likely smaller than requested range): ${start}-${end}`);
-          this.downloadWithoutRange(threadId);
-          return;
-        }
-
-        if (!response.ok && response.status !== 206) {
-          throw new Error('Range header not supported');
-        }
-
-        const contentLength = parseInt(response.headers.get('Content-Length') ?? '0');
-        const reader = response.body.getReader();
-
-        let isDone = false;
-        while (this.#running && !this.isComplete() && !isDone) {
-          const { done, value } = await reader.read();
-
-          if (done || !this.#running) {
-            isDone = true;
-            break;
-          }
-
-          const remainingNeeded = this.#targetSize - (this.#bytesDownloaded + this.#bytesUploaded);
-          const bytesToCount = Math.min(value.length, remainingNeeded);
-
-          this.#bytesDownloaded += bytesToCount;
-
-          if (this.isComplete()) {
-            this.completeOperation();
-            return;
-          }
-        }
-
-        if (!this.isComplete() && this.#running) {
-          await new Promise(resolve => setTimeout(resolve, 50));
-        }
-      } catch (error) {
-        if (error.name === 'AbortError') {
-          return;
-        }
-
-        if (error.message && error.message.includes('416')) {
-          this.downloadWithoutRange(threadId);
-          return;
-        }
-
-        if (error.message === 'Range header not supported' && this.#running) {
-          this.downloadWithoutRange(threadId);
-          return;
-        }
-
-        console.warn(`Download error (continuing anyway): ${error.message}`);
-
-        if (this.#running && !this.isComplete()) {
-          await new Promise(resolve => setTimeout(resolve, 100));
-        }
+      try {
+        return JSON.parse(envelope.data);
+      } catch {
+        return undefined;
       }
     }
-  }
 
-  async downloadWithoutRange(threadId) {
-    if (!this.#running) return;
+    load(fallback) {
+      let value;
 
-    const controller = new AbortController();
-    this.#downloadControllers[threadId] = controller;
-
-    while (this.#running && !this.isComplete()) {
       try {
-        const url = `${this.#downloadFile}?t=${Date.now()}-${Math.random()}`;
-
-        const response = await fetch(url, {
-          signal: controller.signal,
-          headers: {
-            'Accept-Encoding': 'identity'
-          }
-        });
-
-        this.#firstResponseReceived = true;
-        const reader = response.body.getReader();
-
-        let isDone = false;
-        while (this.#running && !isDone) {
-          const { done, value } = await reader.read();
-
-          if (done) {
-            isDone = true;
-            break;
-          }
-
-          if (!this.#running) break;
-
-          const remainingNeeded = this.#targetSize - (this.#bytesDownloaded + this.#bytesUploaded);
-          const bytesToCount = Math.min(value.length, remainingNeeded);
-
-          this.#bytesDownloaded += bytesToCount;
-
-          if (this.isComplete()) {
-            this.completeOperation();
-            return;
-          }
-        }
-
-        if (this.#running && !this.isComplete()) {
-          await new Promise(resolve => setTimeout(resolve, 50));
-        }
-      } catch (error) {
-        if (error.name !== 'AbortError' && this.#running) {
-          console.warn(`Download error (continuing anyway): ${error.message}`);
-        }
-
-        if (this.#running && !this.isComplete() && error.name !== 'AbortError') {
-          await new Promise(resolve => setTimeout(resolve, 500));
-        } else if (error.name === 'AbortError') {
-          return;
-        }
+        value = TwoPhaseStore.#unwrap(window.localStorage.getItem(this.#mainKey));
+      } catch {
+        value = undefined;
       }
-    }
-  }
 
-  startUpload() {
-    const threadsToUse = this.#isDownloadMode ? Math.floor(this.#threadCount / 2) : this.#threadCount;
-
-    for (let i = 0; i < threadsToUse; i++) {
-      const sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
-      const threadSize = Math.min(sizePerThread, this.#targetSize - (i * sizePerThread));
-
-      if (threadSize > 0) {
-        this.uploadChunk(i, threadSize);
-      }
-    }
-  }
-
-  async uploadChunk(threadId, size) {
-    if (!this.#running) return;
-
-    const controller = new AbortController();
-    this.#uploadControllers[threadId] = controller;
-
-    while (this.#running && !this.isComplete()) {
-      try {
-        const remainingNeeded = this.#targetSize - (this.#bytesDownloaded + this.#bytesUploaded);
-
-        const queryParamData = this.generateRandomString(4000);
-
-        const randomHeaders = {};
-        let headerBytesTotal = 0;
-
-        for (let i = 0; i < 16; i++) {
-          const headerName = `X-Random-${this.generateRandomString(10)}`;
-          const headerValue = this.generateRandomString(4000);
-          randomHeaders[headerName] = headerValue;
-          headerBytesTotal += headerName.length + 2 + headerValue.length;
-        }
-
-        const totalTransferSize = queryParamData.length + headerBytesTotal;
-        const url = `${this.#uploadEndpoint}?waste=${queryParamData}`;
-
+      // Main missing or corrupt: try to recover from the staging slot.
+      if (value === undefined) {
         try {
-          await fetch(url, {
-            method: 'GET',
+          value = TwoPhaseStore.#unwrap(window.localStorage.getItem(this.#stagingKey));
+        } catch {
+          value = undefined;
+        }
+
+        if (value !== undefined) {
+          try {
+            window.localStorage.setItem(this.#mainKey, TwoPhaseStore.#wrap(value));
+          } catch {
+            /* best effort */
+          }
+        }
+      }
+
+      // Drop any leftover staging copy now that main is good.
+      try {
+        window.localStorage.removeItem(this.#stagingKey);
+      } catch {
+        /* ignore */
+      }
+
+      return value === undefined ? fallback : value;
+    }
+
+    save(value) {
+      const envelope = TwoPhaseStore.#wrap(value);
+
+      // Phase 1: write to staging and confirm it round-trips.
+      window.localStorage.setItem(this.#stagingKey, envelope);
+      if (window.localStorage.getItem(this.#stagingKey) !== envelope) {
+        throw new Error('Staging write could not be verified');
+      }
+
+      // Phase 2: promote to main, then clear staging.
+      window.localStorage.setItem(this.#mainKey, envelope);
+      window.localStorage.removeItem(this.#stagingKey);
+    }
+
+    clear() {
+      try {
+        window.localStorage.removeItem(this.#mainKey);
+      } catch {
+        /* ignore */
+      }
+      try {
+        window.localStorage.removeItem(this.#stagingKey);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  class DataWaster {
+    /** @type {boolean} */
+    #running = false;
+
+    /** @type {boolean} */
+    #isDownloadMode = true;
+
+    /** @type {boolean} */
+    #isUploadMode = false;
+
+    /** @type {number} */
+    #bytesDownloaded = 0;
+
+    /** @type {number} */
+    #bytesUploaded = 0;
+
+    /** @type {number} */
+    #startTime = 0;
+
+    /** @type {number} */
+    #targetSize = 0;
+
+    /** @type {number} */
+    #threadCount = 8;
+
+    /** @type {AbortController[]} */
+    #downloadControllers = [];
+
+    /** @type {AbortController[]} */
+    #uploadControllers = [];
+
+    /** @type {string} */
+    #downloadFile = './data-waste.bin';
+
+    /** @type {string} */
+    #uploadEndpoint = './wastebin.html';
+
+    /** @type {number} */
+    #MB = 1048576;
+
+    /** @type {number|null} */
+    #updateInterval = null;
+
+    /** @type {object} */
+    #lang = {};
+
+    /** @type {number} */
+    #operationStartTime = 0;
+
+    /** @type {boolean} */
+    #firstResponseReceived = false;
+
+    /** @type {object[]} */
+    #history = [];
+
+    /** @type {TwoPhaseStore} */
+    #store;
+
+    /** @type {boolean} */
+    #sessionActive = false;
+
+    /** @type {boolean} */
+    #lastRunCompleted = false;
+
+    /** @type {number} */
+    #maxRecords = 1000;
+
+    constructor() {
+      this.threadCountInput = document.getElementById('threadCount');
+      this.threadValueDisplay = document.getElementById('threadValue');
+      this.startButton = document.getElementById('startButton');
+      this.dataSizeInput = document.getElementById('dataSize');
+      this.downloadOption = document.getElementById('downloadOption');
+      this.uploadOption = document.getElementById('uploadOption');
+
+      this.totalBytesProcessedElement = document.getElementById('totalBytesProcessed');
+      this.bytesDownloadedElement = document.getElementById('bytesDownloaded');
+      this.bytesUploadedElement = document.getElementById('bytesUploaded');
+      this.totalTransferSpeedElement = document.getElementById('totalTransferSpeed');
+
+      this.downloadProgressBar = document.getElementById('downloadProgress');
+      this.uploadProgressBar = document.getElementById('uploadProgress');
+      this.statusMessage = document.getElementById('statusMessage');
+
+      this.elapsedTimeElement = document.getElementById('elapsedTime');
+      this.startedTimeElement = document.getElementById('startedTime');
+      this.finishedTimeElement = document.getElementById('finishedTime');
+
+      this.historyContainer = document.getElementById('historyContainer');
+      this.historyCountElement = document.getElementById('historyCount');
+      this.historyEmptyElement = document.getElementById('historyEmpty');
+      this.clearHistoryButton = document.getElementById('clearHistoryButton');
+      this.storageNoteElement = document.getElementById('storageNote');
+
+      this.startButton.addEventListener('click', () => this.toggleOperation());
+      this.threadCountInput.addEventListener('input', () => this.updateThreadValue());
+      this.downloadOption.addEventListener('click', () => this.toggleDownloadOption());
+      this.uploadOption.addEventListener('click', () => this.toggleUploadOption());
+      this.clearHistoryButton.addEventListener('click', () => this.clearHistory());
+
+      this.#store = new TwoPhaseStore('data-waster:history');
+      this.#history = this.#store.load([]);
+      if (!Array.isArray(this.#history)) this.#history = [];
+
+      this.updateThreadValue();
+      this.updateStartButtonState();
+
+      this.elapsedTimeElement.textContent = this.formatDuration(0);
+      this.startedTimeElement.textContent = '—';
+      this.finishedTimeElement.textContent = '—';
+
+      this.renderHistory();
+
+      this.loadLanguage().then(() => {
+        this.applyLanguage();
+        this.renderHistory();
+      });
+    }
+
+    async loadLanguage() {
+      const langCode = navigator.language.startsWith('ko') ? 'ko' : 'en';
+      document.documentElement.lang = langCode;
+
+      try {
+        const response = await fetch(`./langs-${langCode}.json`);
+        if (!response.ok) throw new Error('Failed to load language file');
+        this.#lang = await response.json();
+      } catch (error) {
+        console.error('Error loading language file:', error);
+        try {
+          const fallbackResponse = await fetch('./langs-en.json');
+          this.#lang = await fallbackResponse.json();
+        } catch (e) {
+          console.error('Could not load fallback language file:', e);
+        }
+      }
+    }
+
+    applyLanguage() {
+      const elementsToTranslate = {
+        title: 'title',
+        desc: 'desc',
+        downloadLabel: 'downloadLabel',
+        uploadLabel: 'uploadLabel',
+        sizeLabel: 'sizeLabel',
+        threadLabel: 'threadLabel',
+        downloadProgressLabel: 'downloadProgressLabel',
+        uploadProgressLabel: 'uploadProgressLabel',
+        totalProgressLabel: 'totalProgressLabel',
+        totalSpeedLabel: 'totalSpeedLabel',
+        toggleHint: 'toggleHint',
+        elapsedLabel: 'elapsedLabel',
+        startedLabel: 'startedLabel',
+        finishedLabel: 'finishedLabel',
+        historyTitle: 'historyTitle',
+        clearHistoryButton: 'clearHistoryLabel',
+        historyEmpty: 'historyEmpty'
+      };
+
+      Object.entries(elementsToTranslate).forEach(([key, id]) => {
+        const element = document.getElementById(id);
+        if (element && this.#lang[key]) {
+          element.textContent = this.#lang[key];
+        }
+      });
+
+      if (this.startButton && this.#lang.startButton && !this.#running) {
+        this.startButton.textContent = this.#lang.startButton;
+      }
+    }
+
+    updateThreadValue() {
+      this.#threadCount = parseInt(this.threadCountInput.value);
+      this.threadValueDisplay.textContent = this.#threadCount;
+    }
+
+    updateStartButtonState() {
+      const isDownloadActive = this.downloadOption.getAttribute('data-active') === 'true';
+      const isUploadActive = this.uploadOption.getAttribute('data-active') === 'true';
+      const anySelected = isDownloadActive || isUploadActive;
+      this.startButton.disabled = !anySelected;
+    }
+
+    toggleOperation() {
+      if (this.#running) {
+        this.stop();
+      } else {
+        this.start();
+      }
+    }
+
+    start() {
+      const isDownloadActive = this.downloadOption.getAttribute('data-active') === 'true';
+      const isUploadActive = this.uploadOption.getAttribute('data-active') === 'true';
+
+      if (!isDownloadActive && !isUploadActive) {
+        this.statusMessage.textContent = 'Please select at least one operation (Download or Upload)';
+        this.statusMessage.className = 'text-warning';
+        return;
+      }
+
+      this.#bytesDownloaded = 0;
+      this.#bytesUploaded = 0;
+      this.#downloadControllers = [];
+      this.#uploadControllers = [];
+      this.#firstResponseReceived = false;
+      this.#lastRunCompleted = false;
+      this.#operationStartTime = Date.now();
+
+      this.#isDownloadMode = isDownloadActive;
+      this.#isUploadMode = isUploadActive;
+      this.#targetSize = parseInt(this.dataSizeInput.value) * this.#MB;
+
+      const isInfiniteMode = this.#targetSize === 0;
+
+      if (!isInfiniteMode && (isNaN(this.#targetSize) || this.#targetSize < 0)) {
+        this.statusMessage.textContent = this.#lang.invalidSizeError || 'Please enter a valid data size greater than 0 MB';
+        return;
+      }
+
+      if (isInfiniteMode) {
+        this.statusMessage.textContent = 'Running in infinite mode. Data waster will run until manually stopped.';
+        this.statusMessage.className = 'text-info';
+      } else {
+        this.statusMessage.textContent = '';
+        this.statusMessage.className = 'text-warning';
+      }
+
+      this.startButton.textContent = this.#lang.stopButton || 'Stop';
+      this.dataSizeInput.disabled = true;
+      this.downloadOption.disabled = true;
+      this.uploadOption.disabled = true;
+      this.threadCountInput.disabled = true;
+      this.#running = true;
+      this.#sessionActive = true;
+      this.#startTime = Date.now();
+
+      this.startedTimeElement.textContent = this.formatTime(this.#startTime);
+      this.finishedTimeElement.textContent = '—';
+
+      this.updateUI();
+
+      this.#updateInterval = setInterval(() => this.updateUI(), 50);
+
+      if (this.#isDownloadMode) {
+        this.startDownload();
+      }
+
+      if (this.#isUploadMode) {
+        this.startUpload();
+      }
+    }
+
+    stop() {
+      const endTime = Date.now();
+      const wasActive = this.#sessionActive;
+
+      this.#running = false;
+      this.#sessionActive = false;
+
+      this.#downloadControllers.forEach(controller => controller?.abort());
+      this.#uploadControllers.forEach(controller => controller?.abort());
+
+      this.startButton.textContent = this.#lang.startButton || 'Start';
+      this.dataSizeInput.disabled = false;
+      this.downloadOption.disabled = false;
+      this.uploadOption.disabled = false;
+      this.threadCountInput.disabled = false;
+
+      this.updateUI();
+
+      if (this.#updateInterval) {
+        clearInterval(this.#updateInterval);
+        this.#updateInterval = null;
+      }
+
+      this.finishedTimeElement.textContent = this.formatTime(endTime);
+
+      if (wasActive) {
+        this.recordSession(endTime);
+      }
+    }
+
+    startDownload() {
+      const threadsToUse = this.#isUploadMode ? Math.floor(this.#threadCount / 2) : this.#threadCount;
+
+      this.getFileSize().then(fileSize => {
+        let sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
+
+        if (fileSize > 0 && fileSize < this.#targetSize) {
+          sizePerThread = Math.ceil(fileSize / threadsToUse);
+        }
+
+        const ranges = Array.from({ length: threadsToUse }, (_, i) => {
+          const start = i * sizePerThread;
+          const end = Math.min(start + sizePerThread - 1, fileSize > 0 ? fileSize - 1 : this.#targetSize - 1);
+          return start < (fileSize > 0 ? fileSize : this.#targetSize) ? { start, end } : null;
+        }).filter(Boolean);
+
+        ranges.forEach((range, index) => {
+          this.downloadChunk(index, range.start, range.end);
+        });
+      }).catch(() => {
+        const sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
+
+        const ranges = Array.from({ length: threadsToUse }, (_, i) => {
+          const start = i * sizePerThread;
+          const end = Math.min(start + sizePerThread - 1, this.#targetSize - 1);
+          return start < this.#targetSize ? { start, end } : null;
+        }).filter(Boolean);
+
+        ranges.forEach((range, index) => {
+          this.downloadChunk(index, range.start, range.end);
+        });
+      });
+    }
+
+    async downloadChunk(threadId, start, end) {
+      if (!this.#running) return;
+
+      const controller = new AbortController();
+      this.#downloadControllers[threadId] = controller;
+
+      while (this.#running && !this.isComplete()) {
+        try {
+          const url = `${this.#downloadFile}?t=${Date.now()}-${Math.random()}`;
+
+          const response = await fetch(url, {
             headers: {
-              'Content-Encoding': 'identity',
-              ...randomHeaders
+              'Range': `bytes=${start}-${end}`,
+              'Accept-Encoding': 'identity'
             },
             signal: controller.signal
           });
 
           this.#firstResponseReceived = true;
-        } catch (fetchError) {
-          const errorMsg = fetchError.message || '';
-          if (!(errorMsg.includes('CORS') ||
-                errorMsg.includes('NetworkError') ||
-                errorMsg.includes('ERR_HTTP2_PROTOCOL_ERROR'))) {
-            console.warn(`Upload error (continuing anyway): ${errorMsg}`);
+
+          if (response.status === 416) {
+            console.log(`Range request not satisfiable (file size likely smaller than requested range): ${start}-${end}`);
+            this.downloadWithoutRange(threadId);
+            return;
           }
+
+          if (!response.ok && response.status !== 206) {
+            throw new Error('Range header not supported');
+          }
+
+          const reader = response.body.getReader();
+
+          let isDone = false;
+          while (this.#running && !this.isComplete() && !isDone) {
+            const { done, value } = await reader.read();
+
+            if (done || !this.#running) {
+              isDone = true;
+              break;
+            }
+
+            const remainingNeeded = this.#targetSize - (this.#bytesDownloaded + this.#bytesUploaded);
+            const bytesToCount = Math.min(value.length, remainingNeeded);
+
+            this.#bytesDownloaded += bytesToCount;
+
+            if (this.isComplete()) {
+              this.completeOperation();
+              return;
+            }
+          }
+
+          if (!this.isComplete() && this.#running) {
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+        } catch (error) {
+          if (error.name === 'AbortError') {
+            return;
+          }
+
+          if (error.message && error.message.includes('416')) {
+            this.downloadWithoutRange(threadId);
+            return;
+          }
+
+          if (error.message === 'Range header not supported' && this.#running) {
+            this.downloadWithoutRange(threadId);
+            return;
+          }
+
+          console.warn(`Download error (continuing anyway): ${error.message}`);
+
+          if (this.#running && !this.isComplete()) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+          }
+        }
+      }
+    }
+
+    async downloadWithoutRange(threadId) {
+      if (!this.#running) return;
+
+      const controller = new AbortController();
+      this.#downloadControllers[threadId] = controller;
+
+      while (this.#running && !this.isComplete()) {
+        try {
+          const url = `${this.#downloadFile}?t=${Date.now()}-${Math.random()}`;
+
+          const response = await fetch(url, {
+            signal: controller.signal,
+            headers: {
+              'Accept-Encoding': 'identity'
+            }
+          });
 
           this.#firstResponseReceived = true;
-        }
+          const reader = response.body.getReader();
 
-        this.#bytesUploaded += totalTransferSize;
+          let isDone = false;
+          while (this.#running && !isDone) {
+            const { done, value } = await reader.read();
 
-        if (this.isComplete()) {
-          this.completeOperation();
-          break;
-        }
-      } catch (error) {
-        if (error.name === 'AbortError') {
-          return;
-        }
+            if (done) {
+              isDone = true;
+              break;
+            }
 
-        console.warn(`Error in upload thread ${threadId}: ${error.message}`);
-      }
+            if (!this.#running) break;
 
-      if (this.#running && !this.isComplete()) {
-        await new Promise(resolve => setTimeout(resolve, 30));
-      }
-    }
-  }
+            const remainingNeeded = this.#targetSize - (this.#bytesDownloaded + this.#bytesUploaded);
+            const bytesToCount = Math.min(value.length, remainingNeeded);
 
-  generateRandomString(length) {
-    const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    let result = '';
+            this.#bytesDownloaded += bytesToCount;
 
-    const randomValues = new Uint32Array(length);
-    window.crypto.getRandomValues(randomValues);
+            if (this.isComplete()) {
+              this.completeOperation();
+              return;
+            }
+          }
 
-    for (let i = 0; i < length; i++) {
-      result += characters.charAt(randomValues[i] % characters.length);
-    }
+          if (this.#running && !this.isComplete()) {
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+        } catch (error) {
+          if (error.name !== 'AbortError' && this.#running) {
+            console.warn(`Download error (continuing anyway): ${error.message}`);
+          }
 
-    return result;
-  }
-
-  isComplete() {
-    if (this.#targetSize === 0) return false;
-
-    const totalBytes = this.#bytesDownloaded + this.#bytesUploaded;
-    return Math.abs(totalBytes - this.#targetSize) < 1;
-  }
-
-  completeOperation() {
-    if (this.#running) {
-      if (this.#targetSize > 0) {
-        const totalBytes = this.#bytesDownloaded + this.#bytesUploaded;
-        if (Math.abs(this.#targetSize - totalBytes) < this.#MB / 100) {
-          if (this.#isDownloadMode && this.#isUploadMode) {
-            const downloadRatio = this.#bytesDownloaded / totalBytes;
-            const uploadRatio = this.#bytesUploaded / totalBytes;
-            this.#bytesDownloaded = this.#targetSize * downloadRatio;
-            this.#bytesUploaded = this.#targetSize * uploadRatio;
-          } else if (this.#isDownloadMode) {
-            this.#bytesDownloaded = this.#targetSize;
-          } else if (this.#isUploadMode) {
-            this.#bytesUploaded = this.#targetSize;
+          if (this.#running && !this.isComplete() && error.name !== 'AbortError') {
+            await new Promise(resolve => setTimeout(resolve, 500));
+          } else if (error.name === 'AbortError') {
+            return;
           }
         }
       }
-
-      this.stop();
-
-      this.updateUI();
-
-      const message = this.#lang.completionMessage || 'Completed {mode} of {size} MB';
-      const modes = [];
-      if (this.#bytesDownloaded > 0) modes.push('download');
-      if (this.#bytesUploaded > 0) modes.push('upload');
-      const mode = modes.join(' and ');
-      const size = (this.#targetSize / this.#MB).toFixed(2);
-
-      this.statusMessage.textContent = message
-        .replace('{mode}', mode)
-        .replace('{size}', size);
-      this.statusMessage.className = 'text-success';
     }
-  }
 
-  updateUI() {
-    const totalBytes = this.#bytesDownloaded + this.#bytesUploaded;
+    startUpload() {
+      const threadsToUse = this.#isDownloadMode ? Math.floor(this.#threadCount / 2) : this.#threadCount;
 
-    let downloadPercent = 0;
-    let uploadPercent = 0;
-    let totalPercent = 0;
+      for (let i = 0; i < threadsToUse; i++) {
+        const sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
+        const threadSize = Math.min(sizePerThread, this.#targetSize - (i * sizePerThread));
 
-    if (this.#targetSize > 0) {
-      if (!this.#running && totalBytes >= this.#targetSize * 0.99) {
-        downloadPercent = this.#isDownloadMode ? 100 : 0;
-        uploadPercent = this.#isUploadMode ? 100 : 0;
+        if (threadSize > 0) {
+          this.uploadChunk(i, threadSize);
+        }
+      }
+    }
+
+    async uploadChunk(threadId, size) {
+      if (!this.#running) return;
+
+      const controller = new AbortController();
+      this.#uploadControllers[threadId] = controller;
+
+      while (this.#running && !this.isComplete()) {
+        try {
+          const queryParamData = this.generateRandomString(4000);
+
+          const randomHeaders = {};
+          let headerBytesTotal = 0;
+
+          for (let i = 0; i < 16; i++) {
+            const headerName = `X-Random-${this.generateRandomString(10)}`;
+            const headerValue = this.generateRandomString(4000);
+            randomHeaders[headerName] = headerValue;
+            headerBytesTotal += headerName.length + 2 + headerValue.length;
+          }
+
+          const totalTransferSize = queryParamData.length + headerBytesTotal;
+          const url = `${this.#uploadEndpoint}?waste=${queryParamData}`;
+
+          try {
+            await fetch(url, {
+              method: 'GET',
+              headers: {
+                'Content-Encoding': 'identity',
+                ...randomHeaders
+              },
+              signal: controller.signal
+            });
+
+            this.#firstResponseReceived = true;
+          } catch (fetchError) {
+            const errorMsg = fetchError.message || '';
+            if (!(errorMsg.includes('CORS') ||
+                  errorMsg.includes('NetworkError') ||
+                  errorMsg.includes('ERR_HTTP2_PROTOCOL_ERROR'))) {
+              console.warn(`Upload error (continuing anyway): ${errorMsg}`);
+            }
+
+            this.#firstResponseReceived = true;
+          }
+
+          this.#bytesUploaded += totalTransferSize;
+
+          if (this.isComplete()) {
+            this.completeOperation();
+            break;
+          }
+        } catch (error) {
+          if (error.name === 'AbortError') {
+            return;
+          }
+
+          console.warn(`Error in upload thread ${threadId}: ${error.message}`);
+        }
+
+        if (this.#running && !this.isComplete()) {
+          await new Promise(resolve => setTimeout(resolve, 30));
+        }
+      }
+    }
+
+    generateRandomString(length) {
+      const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+      let result = '';
+
+      const randomValues = new Uint32Array(length);
+      window.crypto.getRandomValues(randomValues);
+
+      for (let i = 0; i < length; i++) {
+        result += characters.charAt(randomValues[i] % characters.length);
+      }
+
+      return result;
+    }
+
+    isComplete() {
+      if (this.#targetSize === 0) return false;
+
+      const totalBytes = this.#bytesDownloaded + this.#bytesUploaded;
+      return Math.abs(totalBytes - this.#targetSize) < 1;
+    }
+
+    completeOperation() {
+      if (this.#running) {
+        if (this.#targetSize > 0) {
+          const totalBytes = this.#bytesDownloaded + this.#bytesUploaded;
+          if (Math.abs(this.#targetSize - totalBytes) < this.#MB / 100) {
+            if (this.#isDownloadMode && this.#isUploadMode) {
+              const downloadRatio = this.#bytesDownloaded / totalBytes;
+              const uploadRatio = this.#bytesUploaded / totalBytes;
+              this.#bytesDownloaded = this.#targetSize * downloadRatio;
+              this.#bytesUploaded = this.#targetSize * uploadRatio;
+            } else if (this.#isDownloadMode) {
+              this.#bytesDownloaded = this.#targetSize;
+            } else if (this.#isUploadMode) {
+              this.#bytesUploaded = this.#targetSize;
+            }
+          }
+        }
+
+        this.#lastRunCompleted = true;
+        this.stop();
+
+        this.updateUI();
+
+        const message = this.#lang.completionMessage || 'Completed {mode} of {size} MB';
+        const modes = [];
+        if (this.#bytesDownloaded > 0) modes.push('download');
+        if (this.#bytesUploaded > 0) modes.push('upload');
+        const mode = modes.join(' and ');
+        const size = (this.#targetSize / this.#MB).toFixed(2);
+
+        this.statusMessage.textContent = message
+          .replace('{mode}', mode)
+          .replace('{size}', size);
+        this.statusMessage.className = 'text-success';
+      }
+    }
+
+    updateUI() {
+      const totalBytes = this.#bytesDownloaded + this.#bytesUploaded;
+
+      let downloadPercent = 0;
+      let uploadPercent = 0;
+
+      if (this.#targetSize > 0) {
+        if (!this.#running && totalBytes >= this.#targetSize * 0.99) {
+          downloadPercent = this.#isDownloadMode ? 100 : 0;
+          uploadPercent = this.#isUploadMode ? 100 : 0;
+        } else {
+          downloadPercent = (this.#bytesDownloaded / this.#targetSize) * 100;
+          uploadPercent = (this.#bytesUploaded / this.#targetSize) * 100;
+        }
+      } else if (this.#running) {
+        const cyclePosition = (Date.now() % 5000) / 5000;
+        const pulseValue = 40 * Math.sin(cyclePosition * Math.PI * 2) + 50;
+
+        if (this.#isDownloadMode && this.#isUploadMode) {
+          downloadPercent = this.#bytesDownloaded > 0 ? pulseValue / 2 : 0;
+          uploadPercent = this.#bytesUploaded > 0 ? pulseValue / 2 : 0;
+        } else if (this.#isDownloadMode) {
+          downloadPercent = pulseValue;
+        } else if (this.#isUploadMode) {
+          uploadPercent = pulseValue;
+        }
+      }
+
+      const elapsedSeconds = (Date.now() - this.#startTime) / 1000;
+      const speedMbps = elapsedSeconds > 0 ? (totalBytes / this.#MB) / elapsedSeconds : 0;
+
+      this.totalBytesProcessedElement.textContent = (totalBytes / this.#MB).toFixed(2);
+      this.bytesDownloadedElement.textContent = (this.#bytesDownloaded / this.#MB).toFixed(2);
+      this.bytesUploadedElement.textContent = (this.#bytesUploaded / this.#MB).toFixed(2);
+      this.totalTransferSpeedElement.textContent = speedMbps.toFixed(2);
+
+      const elapsedMs = this.#startTime > 0 ? (Date.now() - this.#startTime) : 0;
+      this.elapsedTimeElement.textContent = this.formatDuration(elapsedMs);
+
+      const safeDownloadPercent = Math.min(100, downloadPercent);
+      const safeUploadPercent = Math.min(100, uploadPercent);
+
+      this.downloadProgressBar.parentElement.style.width = `${safeDownloadPercent}%`;
+      this.uploadProgressBar.parentElement.style.width = `${safeUploadPercent}%`;
+
+      this.downloadProgressBar.parentElement.setAttribute('aria-valuenow', safeDownloadPercent.toFixed(1));
+      this.uploadProgressBar.parentElement.setAttribute('aria-valuenow', safeUploadPercent.toFixed(1));
+
+      const timeSinceStart = Date.now() - this.#operationStartTime;
+      const shouldShowWarning = this.#running &&
+                               speedMbps < 1 &&
+                               timeSinceStart > 30000 &&
+                               this.#firstResponseReceived &&
+                               this.#targetSize !== 0;
+
+      if (shouldShowWarning) {
+        this.statusMessage.textContent = this.#lang.slowNetworkWarning ||
+          'Your network is not fast enough to efficiently waste your data.';
+        this.statusMessage.className = 'text-warning';
+      } else if (this.#running && this.statusMessage.textContent === this.#lang.slowNetworkWarning) {
+        this.statusMessage.textContent = '';
+      }
+    }
+
+    toggleDownloadOption() {
+      const isActive = this.downloadOption.getAttribute('data-active') === 'true';
+      this.downloadOption.setAttribute('data-active', (!isActive).toString());
+
+      if (!isActive) {
+        this.downloadOption.classList.add('active');
       } else {
-        downloadPercent = (this.#bytesDownloaded / this.#targetSize) * 100;
-        uploadPercent = (this.#bytesUploaded / this.#targetSize) * 100;
-        totalPercent = Math.min(100, (totalBytes / this.#targetSize) * 100);
+        this.downloadOption.classList.remove('active');
       }
-    } else if (this.#running) {
-      const cyclePosition = (Date.now() % 5000) / 5000;
-      const pulseValue = 40 * Math.sin(cyclePosition * Math.PI * 2) + 50;
 
-      if (this.#isDownloadMode && this.#isUploadMode) {
-        downloadPercent = this.#bytesDownloaded > 0 ? pulseValue / 2 : 0;
-        uploadPercent = this.#bytesUploaded > 0 ? pulseValue / 2 : 0;
-      } else if (this.#isDownloadMode) {
-        downloadPercent = pulseValue;
-      } else if (this.#isUploadMode) {
-        uploadPercent = pulseValue;
+      this.updateStartButtonState();
+    }
+
+    toggleUploadOption() {
+      const isActive = this.uploadOption.getAttribute('data-active') === 'true';
+      this.uploadOption.setAttribute('data-active', (!isActive).toString());
+
+      if (!isActive) {
+        this.uploadOption.classList.add('active');
+      } else {
+        this.uploadOption.classList.remove('active');
+      }
+
+      this.updateStartButtonState();
+    }
+
+    async getFileSize() {
+      try {
+        const response = await fetch(this.#downloadFile, {
+          method: 'HEAD',
+          cache: 'no-cache'
+        });
+
+        if (!response.ok) return 0;
+
+        const contentLength = response.headers.get('Content-Length');
+        return contentLength ? parseInt(contentLength) : 0;
+      } catch (error) {
+        console.warn('Could not determine file size:', error);
+        return 0;
       }
     }
 
-    const elapsedSeconds = (Date.now() - this.#startTime) / 1000;
-    const speedMbps = elapsedSeconds > 0 ? (totalBytes / this.#MB) / elapsedSeconds : 0;
+    // ── Session history ──────────────────────────────────────────────────────
 
-    this.totalBytesProcessedElement.textContent = (totalBytes / this.#MB).toFixed(2);
-    this.bytesDownloadedElement.textContent = (this.#bytesDownloaded / this.#MB).toFixed(2);
-    this.bytesUploadedElement.textContent = (this.#bytesUploaded / this.#MB).toFixed(2);
-    this.totalTransferSpeedElement.textContent = speedMbps.toFixed(2);
+    recordSession(endTime) {
+      const totalBytes = this.#bytesDownloaded + this.#bytesUploaded;
+      const durationMs = Math.max(0, endTime - this.#startTime);
+      const durationSeconds = durationMs / 1000;
+      const avgSpeedMBps = durationSeconds > 0 ? (totalBytes / this.#MB) / durationSeconds : 0;
 
-    const safeDownloadPercent = Math.min(100, downloadPercent);
-    const safeUploadPercent = Math.min(100, uploadPercent);
+      const record = {
+        startedAt: this.#startTime,
+        endedAt: endTime,
+        durationMs,
+        download: this.#isDownloadMode,
+        upload: this.#isUploadMode,
+        infinite: this.#targetSize === 0,
+        targetMB: this.#targetSize / this.#MB,
+        totalMB: totalBytes / this.#MB,
+        downloadedMB: this.#bytesDownloaded / this.#MB,
+        uploadedMB: this.#bytesUploaded / this.#MB,
+        avgSpeedMBps,
+        threads: this.#threadCount,
+        completed: this.#lastRunCompleted
+      };
 
-    this.downloadProgressBar.parentElement.style.width = `${safeDownloadPercent}%`;
-    this.uploadProgressBar.parentElement.style.width = `${safeUploadPercent}%`;
+      this.#lastRunCompleted = false;
 
-    this.downloadProgressBar.parentElement.setAttribute('aria-valuenow', safeDownloadPercent.toFixed(1));
-    this.uploadProgressBar.parentElement.setAttribute('aria-valuenow', safeUploadPercent.toFixed(1));
+      this.#history.unshift(record);
+      if (this.#history.length > this.#maxRecords) {
+        this.#history.length = this.#maxRecords;
+      }
 
-    const timeSinceStart = Date.now() - this.#operationStartTime;
-    const shouldShowWarning = this.#running &&
-                             speedMbps < 1 &&
-                             timeSinceStart > 30000 &&
-                             this.#firstResponseReceived &&
-                             this.#targetSize !== 0;
-
-    if (shouldShowWarning) {
-      this.statusMessage.textContent = this.#lang.slowNetworkWarning ||
-        'Your network is not fast enough to efficiently waste your data.';
-      this.statusMessage.className = 'text-warning';
-    } else if (this.#running && this.statusMessage.textContent === this.#lang.slowNetworkWarning) {
-      this.statusMessage.textContent = '';
-    }
-  }
-
-  toggleDownloadOption() {
-    const isActive = this.downloadOption.getAttribute('data-active') === 'true';
-    this.downloadOption.setAttribute('data-active', (!isActive).toString());
-
-    if (!isActive) {
-      this.downloadOption.classList.add('active');
-    } else {
-      this.downloadOption.classList.remove('active');
+      this.persistHistory();
+      this.renderHistory();
     }
 
-    this.updateStartButtonState();
-  }
-
-  toggleUploadOption() {
-    const isActive = this.uploadOption.getAttribute('data-active') === 'true';
-    this.uploadOption.setAttribute('data-active', (!isActive).toString());
-
-    if (!isActive) {
-      this.uploadOption.classList.add('active');
-    } else {
-      this.uploadOption.classList.remove('active');
+    persistHistory() {
+      try {
+        this.#store.save(this.#history);
+        if (this.storageNoteElement) this.storageNoteElement.textContent = '';
+      } catch (error) {
+        console.warn('Could not save test history:', error);
+        if (this.storageNoteElement) {
+          this.storageNoteElement.textContent = this.#lang.storageUnavailable ||
+            'History could not be saved — storage may be full or disabled. Results will be lost on refresh.';
+        }
+      }
     }
 
-    this.updateStartButtonState();
-  }
+    clearHistory() {
+      if (this.#history.length > 0) {
+        const message = this.#lang.clearConfirm || 'Clear all recorded history? This cannot be undone.';
+        if (!window.confirm(message)) return;
+      }
 
-  async getFileSize() {
-    try {
-      const response = await fetch(this.#downloadFile, {
-        method: 'HEAD',
-        cache: 'no-cache'
+      this.#history = [];
+      this.#store.clear();
+      if (this.storageNoteElement) this.storageNoteElement.textContent = '';
+      this.renderHistory();
+    }
+
+    renderHistory() {
+      if (!this.historyContainer) return;
+
+      if (this.historyCountElement) {
+        this.historyCountElement.textContent = String(this.#history.length);
+      }
+
+      if (this.historyEmptyElement) {
+        this.historyEmptyElement.style.display = this.#history.length === 0 ? '' : 'none';
+      }
+
+      const fragment = document.createDocumentFragment();
+      for (const record of this.#history) {
+        fragment.appendChild(this.buildHistoryCard(record));
+      }
+
+      this.historyContainer.replaceChildren(fragment);
+    }
+
+    buildHistoryCard(record) {
+      const lang = this.#lang;
+
+      const startedAt = Number(record.startedAt) || Date.now();
+      const durationMs = Number(record.durationMs) || 0;
+      const totalMB = Number(record.totalMB) || 0;
+      const downloadedMB = Number(record.downloadedMB) || 0;
+      const uploadedMB = Number(record.uploadedMB) || 0;
+      const avgSpeedMBps = Number(record.avgSpeedMBps) || 0;
+      const threads = Number(record.threads) || 0;
+      const targetMB = Number(record.targetMB) || 0;
+      const infinite = Boolean(record.infinite);
+      const isDownload = Boolean(record.download);
+      const isUpload = Boolean(record.upload);
+      const completed = Boolean(record.completed);
+
+      const downloadText = lang.downloadLabel || 'Download';
+      const uploadText = lang.uploadLabel || 'Upload';
+
+      let modeText;
+      let modeClass;
+      if (isDownload && isUpload) {
+        modeText = `${downloadText} + ${uploadText}`;
+        modeClass = 'text-bg-info';
+      } else if (isUpload) {
+        modeText = uploadText;
+        modeClass = 'text-bg-success';
+      } else if (isDownload) {
+        modeText = downloadText;
+        modeClass = 'text-bg-primary';
+      } else {
+        modeText = '—';
+        modeClass = 'text-bg-secondary';
+      }
+
+      const statusText = completed
+        ? (lang.statusCompleted || 'Completed')
+        : (lang.statusStopped || 'Stopped');
+      const statusClass = completed ? 'text-bg-success' : 'text-bg-secondary';
+
+      const header = el('div', {
+        class: 'd-flex justify-content-between align-items-start gap-2 mb-2',
+        children: [
+          el('span', { class: `badge ${modeClass}`, text: modeText }),
+          el('span', { class: `badge ${statusClass}`, text: statusText })
+        ]
       });
 
-      if (!response.ok) return 0;
+      const when = el('div', {
+        class: 'text-body-secondary small mb-2',
+        text: this.formatDateTime(startedAt)
+      });
 
-      const contentLength = response.headers.get('Content-Length');
-      return contentLength ? parseInt(contentLength) : 0;
-    } catch (error) {
-      console.warn('Could not determine file size:', error);
-      return 0;
+      const stats = el('div', {
+        class: 'row g-2 small mb-0',
+        children: [
+          this.buildStat(lang.cardDuration || 'Duration', this.formatDuration(durationMs)),
+          this.buildStat(lang.cardAvgSpeed || 'Avg speed', `${avgSpeedMBps.toFixed(2)} MB/s`),
+          this.buildStat(lang.cardTotal || 'Total', `${totalMB.toFixed(2)} MB`),
+          this.buildStat(lang.cardTarget || 'Target', infinite ? '∞' : `${Math.round(targetMB).toLocaleString()} MB`),
+          this.buildStat(`↓ ${lang.cardDownloaded || 'Downloaded'}`, `${downloadedMB.toFixed(2)} MB`),
+          this.buildStat(`↑ ${lang.cardUploaded || 'Uploaded'}`, `${uploadedMB.toFixed(2)} MB`),
+          this.buildStat(lang.cardConnections || 'Connections', String(threads))
+        ]
+      });
+
+      const body = el('div', { class: 'card-body', children: [header, when, stats] });
+      const card = el('div', { class: 'card h-100 shadow-sm', children: [body] });
+      return el('div', { class: 'col', children: [card] });
+    }
+
+    buildStat(label, value) {
+      return el('div', {
+        class: 'col-6',
+        children: [
+          el('div', { class: 'text-body-secondary', text: label }),
+          el('div', { class: 'fw-semibold text-truncate', text: value, attrs: { title: value } })
+        ]
+      });
+    }
+
+    formatDuration(ms) {
+      if (!Number.isFinite(ms) || ms < 0) ms = 0;
+
+      const totalSeconds = ms / 1000;
+      const hours = Math.floor(totalSeconds / 3600);
+      const minutes = Math.floor((totalSeconds % 3600) / 60);
+      const seconds = totalSeconds % 60;
+      const pad2 = (n) => String(n).padStart(2, '0');
+
+      if (hours > 0) return `${hours}h ${pad2(minutes)}m ${pad2(Math.floor(seconds))}s`;
+      if (minutes > 0) return `${minutes}m ${pad2(Math.floor(seconds))}s`;
+      return `${seconds.toFixed(1)}s`;
+    }
+
+    formatTime(epoch) {
+      return new Date(epoch).toLocaleTimeString();
+    }
+
+    formatDateTime(epoch) {
+      return new Date(epoch).toLocaleString();
     }
   }
-}
 
-// Initialize the app when DOM is ready
-document.addEventListener('DOMContentLoaded', () => {
-  window.dataWaster = new DataWaster();
-});
+  document.addEventListener('DOMContentLoaded', () => {
+    window.dataWaster = new DataWaster();
+  });
+})();
