@@ -1,0 +1,1541 @@
+===============================================================================
+ASP.NET PROJECT EXPORT  (git-tracked files)
+Generated: 06/16/2026 09:42:08
+Project Path: D:\DEV\personal\data-waster
+Excluded:   docs/llm
+===============================================================================
+
+DIRECTORY TREE:
+===============
+data-waster/
+├── .gitignore
+├── app.js
+├── data-waste.bin
+├── digitalWaste.js
+├── export.ps1
+├── generate.js
+├── index.html
+├── langs-en.json
+├── langs-ko.json
+├── LICENSE
+├── package.json
+├── README.md
+├── robots.txt
+└── wastebin.html
+
+FILE CONTENTS:
+==============
+
+================================================================================
+FILE: .gitignore
+SIZE: 0.06 KB
+MODIFIED: 06/16/2026 09:36:27
+================================================================================
+
+*.py
+*.php
+
+node_modules/
+npm-debug.log
+package-lock.json
+
+
+
+================================================================================
+FILE: app.js
+SIZE: 20.95 KB
+MODIFIED: 06/16/2026 09:36:27
+================================================================================
+
+class DataWaster {
+  /** @type {boolean} */
+  #running = false;
+
+  /** @type {boolean} */
+  #isDownloadMode = true;
+
+  /** @type {boolean} */
+  #isUploadMode = false;
+
+  /** @type {number} */
+  #bytesDownloaded = 0;
+
+  /** @type {number} */
+  #bytesUploaded = 0;
+
+  /** @type {number} */
+  #startTime = 0;
+
+  /** @type {number} */
+  #targetSize = 0;
+
+  /** @type {number} */
+  #threadCount = 8;
+
+  /** @type {AbortController[]} */
+  #downloadControllers = [];
+
+  /** @type {AbortController[]} */
+  #uploadControllers = [];
+
+  /** @type {string} */
+  #downloadFile = './data-waste.bin';
+
+  /** @type {string} */
+  #uploadEndpoint = './wastebin.html';
+
+  /** @type {number} */
+  #chunkSize = 100 * 1024 * 1024;
+
+  /** @type {number} */
+  #MB = 1048576;
+
+  /** @type {number} */
+  #updateInterval = null;
+
+  /** @type {object} */
+  #lang = {};
+
+  /** @type {number} */
+  #operationStartTime = 0;
+
+  /** @type {boolean} */
+  #firstResponseReceived = false;
+
+  constructor() {
+    this.threadCountInput = document.getElementById('threadCount');
+    this.threadValueDisplay = document.getElementById('threadValue');
+    this.startButton = document.getElementById('startButton');
+    this.dataSizeInput = document.getElementById('dataSize');
+    this.downloadOption = document.getElementById('downloadOption');
+    this.uploadOption = document.getElementById('uploadOption');
+
+    this.totalBytesProcessedElement = document.getElementById('totalBytesProcessed');
+    this.bytesDownloadedElement = document.getElementById('bytesDownloaded');
+    this.bytesUploadedElement = document.getElementById('bytesUploaded');
+    this.totalTransferSpeedElement = document.getElementById('totalTransferSpeed');
+
+    this.downloadProgressBar = document.getElementById('downloadProgress');
+    this.uploadProgressBar = document.getElementById('uploadProgress');
+    this.statusMessage = document.getElementById('statusMessage');
+
+    this.startButton.addEventListener('click', () => this.toggleOperation());
+    this.threadCountInput.addEventListener('input', () => this.updateThreadValue());
+    this.downloadOption.addEventListener('click', () => this.toggleDownloadOption());
+    this.uploadOption.addEventListener('click', () => this.toggleUploadOption());
+
+    this.updateThreadValue();
+    this.updateStartButtonState();
+    this.loadLanguage().then(() => this.applyLanguage());
+  }
+
+  async loadLanguage() {
+    const langCode = navigator.language.startsWith('ko') ? 'ko' : 'en';
+
+    try {
+      const response = await fetch(`./langs-${langCode}.json`);
+      if (!response.ok) throw new Error('Failed to load language file');
+      this.#lang = await response.json();
+    } catch (error) {
+      console.error('Error loading language file:', error);
+      try {
+        const fallbackResponse = await fetch('./langs-en.json');
+        this.#lang = await fallbackResponse.json();
+      } catch (e) {
+        console.error('Could not load fallback language file:', e);
+      }
+    }
+  }
+
+  applyLanguage() {
+    const elementsToTranslate = {
+      'title': 'title',
+      'desc': 'desc',
+      'downloadLabel': 'downloadLabel',
+      'uploadLabel': 'uploadLabel',
+      'sizeLabel': 'sizeLabel',
+      'threadLabel': 'threadLabel',
+      'downloadProgressLabel': 'downloadProgressLabel',
+      'uploadProgressLabel': 'uploadProgressLabel',
+      'totalProgressLabel': 'totalProgressLabel',
+      'totalSpeedLabel': 'totalSpeedLabel',
+      'toggleHint': 'toggleHint'
+    };
+
+    Object.entries(elementsToTranslate).forEach(([key, id]) => {
+      const element = document.getElementById(id);
+      if (element && this.#lang[key]) {
+        element.textContent = this.#lang[key];
+      }
+    });
+
+    if (this.startButton && this.#lang.startButton) {
+      this.startButton.textContent = this.#lang.startButton;
+    }
+  }
+
+  updateThreadValue() {
+    this.#threadCount = parseInt(this.threadCountInput.value);
+    this.threadValueDisplay.textContent = this.#threadCount;
+  }
+
+  updateStartButtonState() {
+    const isDownloadActive = this.downloadOption.getAttribute('data-active') === 'true';
+    const isUploadActive = this.uploadOption.getAttribute('data-active') === 'true';
+    const anySelected = isDownloadActive || isUploadActive;
+    this.startButton.disabled = !anySelected;
+  }
+
+  toggleOperation() {
+    if (this.#running) {
+      this.stop();
+    } else {
+      this.start();
+    }
+  }
+
+  start() {
+    const isDownloadActive = this.downloadOption.getAttribute('data-active') === 'true';
+    const isUploadActive = this.uploadOption.getAttribute('data-active') === 'true';
+
+    if (!isDownloadActive && !isUploadActive) {
+      this.statusMessage.textContent = 'Please select at least one operation (Download or Upload)';
+      this.statusMessage.className = 'text-warning';
+      return;
+    }
+
+    this.#bytesDownloaded = 0;
+    this.#bytesUploaded = 0;
+    this.#downloadControllers = [];
+    this.#uploadControllers = [];
+    this.#firstResponseReceived = false;
+    this.#operationStartTime = Date.now();
+
+    this.#isDownloadMode = isDownloadActive;
+    this.#isUploadMode = isUploadActive;
+    this.#targetSize = parseInt(this.dataSizeInput.value) * this.#MB;
+
+    const isInfiniteMode = this.#targetSize === 0;
+
+    if (!isInfiniteMode && (isNaN(this.#targetSize) || this.#targetSize < 0)) {
+      this.statusMessage.textContent = this.#lang.invalidSizeError || 'Please enter a valid data size greater than 0 MB';
+      return;
+    }
+
+    if (isInfiniteMode) {
+      this.statusMessage.textContent = 'Running in infinite mode. Data waster will run until manually stopped.';
+      this.statusMessage.className = 'text-info';
+    } else {
+      this.statusMessage.textContent = '';
+      this.statusMessage.className = 'text-warning';
+    }
+
+    this.startButton.textContent = this.#lang.stopButton || 'Stop';
+    this.dataSizeInput.disabled = true;
+    this.downloadOption.disabled = true;
+    this.uploadOption.disabled = true;
+    this.threadCountInput.disabled = true;
+    this.#running = true;
+    this.#startTime = Date.now();
+    this.updateUI();
+
+    this.#updateInterval = setInterval(() => this.updateUI(), 50);
+
+    if (this.#isDownloadMode) {
+      this.startDownload();
+    }
+
+    if (this.#isUploadMode) {
+      this.startUpload();
+    }
+  }
+
+  stop() {
+    this.#running = false;
+
+    this.#downloadControllers.forEach(controller => controller?.abort());
+    this.#uploadControllers.forEach(controller => controller?.abort());
+
+    this.startButton.textContent = this.#lang.startButton || 'Start';
+    this.dataSizeInput.disabled = false;
+    this.downloadOption.disabled = false;
+    this.uploadOption.disabled = false;
+    this.threadCountInput.disabled = false;
+
+    this.updateUI();
+
+    if (this.#updateInterval) {
+      clearInterval(this.#updateInterval);
+      this.#updateInterval = null;
+    }
+  }
+
+  startDownload() {
+    const threadsToUse = this.#isUploadMode ? Math.floor(this.#threadCount / 2) : this.#threadCount;
+
+    this.getFileSize().then(fileSize => {
+      let sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
+
+      if (fileSize > 0 && fileSize < this.#targetSize) {
+        sizePerThread = Math.ceil(fileSize / threadsToUse);
+      }
+
+      const ranges = Array.from({ length: threadsToUse }, (_, i) => {
+        const start = i * sizePerThread;
+        const end = Math.min(start + sizePerThread - 1, fileSize > 0 ? fileSize - 1 : this.#targetSize - 1);
+        return start < (fileSize > 0 ? fileSize : this.#targetSize) ? { start, end } : null;
+      }).filter(Boolean);
+
+      ranges.forEach((range, index) => {
+        this.downloadChunk(index, range.start, range.end);
+      });
+    }).catch(() => {
+      const sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
+
+      const ranges = Array.from({ length: threadsToUse }, (_, i) => {
+        const start = i * sizePerThread;
+        const end = Math.min(start + sizePerThread - 1, this.#targetSize - 1);
+        return start < this.#targetSize ? { start, end } : null;
+      }).filter(Boolean);
+
+      ranges.forEach((range, index) => {
+        this.downloadChunk(index, range.start, range.end);
+      });
+    });
+  }
+
+  async downloadChunk(threadId, start, end) {
+    if (!this.#running) return;
+
+    const controller = new AbortController();
+    this.#downloadControllers[threadId] = controller;
+
+    while (this.#running && !this.isComplete()) {
+      try {
+        const url = `${this.#downloadFile}?t=${Date.now()}-${Math.random()}`;
+
+        const response = await fetch(url, {
+          headers: {
+            'Range': `bytes=${start}-${end}`,
+            'Accept-Encoding': 'identity'
+          },
+          signal: controller.signal
+        });
+
+        this.#firstResponseReceived = true;
+
+        if (response.status === 416) {
+          console.log(`Range request not satisfiable (file size likely smaller than requested range): ${start}-${end}`);
+          this.downloadWithoutRange(threadId);
+          return;
+        }
+
+        if (!response.ok && response.status !== 206) {
+          throw new Error('Range header not supported');
+        }
+
+        const contentLength = parseInt(response.headers.get('Content-Length') ?? '0');
+        const reader = response.body.getReader();
+
+        let isDone = false;
+        while (this.#running && !this.isComplete() && !isDone) {
+          const { done, value } = await reader.read();
+
+          if (done || !this.#running) {
+            isDone = true;
+            break;
+          }
+
+          const remainingNeeded = this.#targetSize - (this.#bytesDownloaded + this.#bytesUploaded);
+          const bytesToCount = Math.min(value.length, remainingNeeded);
+
+          this.#bytesDownloaded += bytesToCount;
+
+          if (this.isComplete()) {
+            this.completeOperation();
+            return;
+          }
+        }
+
+        if (!this.isComplete() && this.#running) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+      } catch (error) {
+        if (error.name === 'AbortError') {
+          return;
+        }
+
+        if (error.message && error.message.includes('416')) {
+          this.downloadWithoutRange(threadId);
+          return;
+        }
+
+        if (error.message === 'Range header not supported' && this.#running) {
+          this.downloadWithoutRange(threadId);
+          return;
+        }
+
+        console.warn(`Download error (continuing anyway): ${error.message}`);
+
+        if (this.#running && !this.isComplete()) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+      }
+    }
+  }
+
+  async downloadWithoutRange(threadId) {
+    if (!this.#running) return;
+
+    const controller = new AbortController();
+    this.#downloadControllers[threadId] = controller;
+
+    while (this.#running && !this.isComplete()) {
+      try {
+        const url = `${this.#downloadFile}?t=${Date.now()}-${Math.random()}`;
+
+        const response = await fetch(url, {
+          signal: controller.signal,
+          headers: {
+            'Accept-Encoding': 'identity'
+          }
+        });
+
+        this.#firstResponseReceived = true;
+        const reader = response.body.getReader();
+
+        let isDone = false;
+        while (this.#running && !isDone) {
+          const { done, value } = await reader.read();
+
+          if (done) {
+            isDone = true;
+            break;
+          }
+
+          if (!this.#running) break;
+
+          const remainingNeeded = this.#targetSize - (this.#bytesDownloaded + this.#bytesUploaded);
+          const bytesToCount = Math.min(value.length, remainingNeeded);
+
+          this.#bytesDownloaded += bytesToCount;
+
+          if (this.isComplete()) {
+            this.completeOperation();
+            return;
+          }
+        }
+
+        if (this.#running && !this.isComplete()) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+      } catch (error) {
+        if (error.name !== 'AbortError' && this.#running) {
+          console.warn(`Download error (continuing anyway): ${error.message}`);
+        }
+
+        if (this.#running && !this.isComplete() && error.name !== 'AbortError') {
+          await new Promise(resolve => setTimeout(resolve, 500));
+        } else if (error.name === 'AbortError') {
+          return;
+        }
+      }
+    }
+  }
+
+  startUpload() {
+    const threadsToUse = this.#isDownloadMode ? Math.floor(this.#threadCount / 2) : this.#threadCount;
+
+    for (let i = 0; i < threadsToUse; i++) {
+      const sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
+      const threadSize = Math.min(sizePerThread, this.#targetSize - (i * sizePerThread));
+
+      if (threadSize > 0) {
+        this.uploadChunk(i, threadSize);
+      }
+    }
+  }
+
+  async uploadChunk(threadId, size) {
+    if (!this.#running) return;
+
+    const controller = new AbortController();
+    this.#uploadControllers[threadId] = controller;
+
+    while (this.#running && !this.isComplete()) {
+      try {
+        const remainingNeeded = this.#targetSize - (this.#bytesDownloaded + this.#bytesUploaded);
+
+        const queryParamData = this.generateRandomString(4000);
+
+        const randomHeaders = {};
+        let headerBytesTotal = 0;
+
+        for (let i = 0; i < 16; i++) {
+          const headerName = `X-Random-${this.generateRandomString(10)}`;
+          const headerValue = this.generateRandomString(4000);
+          randomHeaders[headerName] = headerValue;
+          headerBytesTotal += headerName.length + 2 + headerValue.length;
+        }
+
+        const totalTransferSize = queryParamData.length + headerBytesTotal;
+        const url = `${this.#uploadEndpoint}?waste=${queryParamData}`;
+
+        try {
+          await fetch(url, {
+            method: 'GET',
+            headers: {
+              'Content-Encoding': 'identity',
+              ...randomHeaders
+            },
+            signal: controller.signal
+          });
+
+          this.#firstResponseReceived = true;
+        } catch (fetchError) {
+          const errorMsg = fetchError.message || '';
+          if (!(errorMsg.includes('CORS') ||
+                errorMsg.includes('NetworkError') ||
+                errorMsg.includes('ERR_HTTP2_PROTOCOL_ERROR'))) {
+            console.warn(`Upload error (continuing anyway): ${errorMsg}`);
+          }
+
+          this.#firstResponseReceived = true;
+        }
+
+        this.#bytesUploaded += totalTransferSize;
+
+        if (this.isComplete()) {
+          this.completeOperation();
+          break;
+        }
+      } catch (error) {
+        if (error.name === 'AbortError') {
+          return;
+        }
+
+        console.warn(`Error in upload thread ${threadId}: ${error.message}`);
+      }
+
+      if (this.#running && !this.isComplete()) {
+        await new Promise(resolve => setTimeout(resolve, 30));
+      }
+    }
+  }
+
+  generateRandomString(length) {
+    const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    let result = '';
+
+    const randomValues = new Uint32Array(length);
+    window.crypto.getRandomValues(randomValues);
+
+    for (let i = 0; i < length; i++) {
+      result += characters.charAt(randomValues[i] % characters.length);
+    }
+
+    return result;
+  }
+
+  isComplete() {
+    if (this.#targetSize === 0) return false;
+
+    const totalBytes = this.#bytesDownloaded + this.#bytesUploaded;
+    return Math.abs(totalBytes - this.#targetSize) < 1;
+  }
+
+  completeOperation() {
+    if (this.#running) {
+      if (this.#targetSize > 0) {
+        const totalBytes = this.#bytesDownloaded + this.#bytesUploaded;
+        if (Math.abs(this.#targetSize - totalBytes) < this.#MB / 100) {
+          if (this.#isDownloadMode && this.#isUploadMode) {
+            const downloadRatio = this.#bytesDownloaded / totalBytes;
+            const uploadRatio = this.#bytesUploaded / totalBytes;
+            this.#bytesDownloaded = this.#targetSize * downloadRatio;
+            this.#bytesUploaded = this.#targetSize * uploadRatio;
+          } else if (this.#isDownloadMode) {
+            this.#bytesDownloaded = this.#targetSize;
+          } else if (this.#isUploadMode) {
+            this.#bytesUploaded = this.#targetSize;
+          }
+        }
+      }
+
+      this.stop();
+
+      this.updateUI();
+
+      const message = this.#lang.completionMessage || 'Completed {mode} of {size} MB';
+      const modes = [];
+      if (this.#bytesDownloaded > 0) modes.push('download');
+      if (this.#bytesUploaded > 0) modes.push('upload');
+      const mode = modes.join(' and ');
+      const size = (this.#targetSize / this.#MB).toFixed(2);
+
+      this.statusMessage.textContent = message
+        .replace('{mode}', mode)
+        .replace('{size}', size);
+      this.statusMessage.className = 'text-success';
+    }
+  }
+
+  updateUI() {
+    const totalBytes = this.#bytesDownloaded + this.#bytesUploaded;
+
+    let downloadPercent = 0;
+    let uploadPercent = 0;
+    let totalPercent = 0;
+
+    if (this.#targetSize > 0) {
+      if (!this.#running && totalBytes >= this.#targetSize * 0.99) {
+        downloadPercent = this.#isDownloadMode ? 100 : 0;
+        uploadPercent = this.#isUploadMode ? 100 : 0;
+      } else {
+        downloadPercent = (this.#bytesDownloaded / this.#targetSize) * 100;
+        uploadPercent = (this.#bytesUploaded / this.#targetSize) * 100;
+        totalPercent = Math.min(100, (totalBytes / this.#targetSize) * 100);
+      }
+    } else if (this.#running) {
+      const cyclePosition = (Date.now() % 5000) / 5000;
+      const pulseValue = 40 * Math.sin(cyclePosition * Math.PI * 2) + 50;
+
+      if (this.#isDownloadMode && this.#isUploadMode) {
+        downloadPercent = this.#bytesDownloaded > 0 ? pulseValue / 2 : 0;
+        uploadPercent = this.#bytesUploaded > 0 ? pulseValue / 2 : 0;
+      } else if (this.#isDownloadMode) {
+        downloadPercent = pulseValue;
+      } else if (this.#isUploadMode) {
+        uploadPercent = pulseValue;
+      }
+    }
+
+    const elapsedSeconds = (Date.now() - this.#startTime) / 1000;
+    const speedMbps = elapsedSeconds > 0 ? (totalBytes / this.#MB) / elapsedSeconds : 0;
+
+    this.totalBytesProcessedElement.textContent = (totalBytes / this.#MB).toFixed(2);
+    this.bytesDownloadedElement.textContent = (this.#bytesDownloaded / this.#MB).toFixed(2);
+    this.bytesUploadedElement.textContent = (this.#bytesUploaded / this.#MB).toFixed(2);
+    this.totalTransferSpeedElement.textContent = speedMbps.toFixed(2);
+
+    const safeDownloadPercent = Math.min(100, downloadPercent);
+    const safeUploadPercent = Math.min(100, uploadPercent);
+
+    this.downloadProgressBar.parentElement.style.width = `${safeDownloadPercent}%`;
+    this.uploadProgressBar.parentElement.style.width = `${safeUploadPercent}%`;
+
+    this.downloadProgressBar.parentElement.setAttribute('aria-valuenow', safeDownloadPercent.toFixed(1));
+    this.uploadProgressBar.parentElement.setAttribute('aria-valuenow', safeUploadPercent.toFixed(1));
+
+    const timeSinceStart = Date.now() - this.#operationStartTime;
+    const shouldShowWarning = this.#running &&
+                             speedMbps < 1 &&
+                             timeSinceStart > 30000 &&
+                             this.#firstResponseReceived &&
+                             this.#targetSize !== 0;
+
+    if (shouldShowWarning) {
+      this.statusMessage.textContent = this.#lang.slowNetworkWarning ||
+        'Your network is not fast enough to efficiently waste your data.';
+      this.statusMessage.className = 'text-warning';
+    } else if (this.#running && this.statusMessage.textContent === this.#lang.slowNetworkWarning) {
+      this.statusMessage.textContent = '';
+    }
+  }
+
+  toggleDownloadOption() {
+    const isActive = this.downloadOption.getAttribute('data-active') === 'true';
+    this.downloadOption.setAttribute('data-active', (!isActive).toString());
+
+    if (!isActive) {
+      this.downloadOption.classList.add('active');
+    } else {
+      this.downloadOption.classList.remove('active');
+    }
+
+    this.updateStartButtonState();
+  }
+
+  toggleUploadOption() {
+    const isActive = this.uploadOption.getAttribute('data-active') === 'true';
+    this.uploadOption.setAttribute('data-active', (!isActive).toString());
+
+    if (!isActive) {
+      this.uploadOption.classList.add('active');
+    } else {
+      this.uploadOption.classList.remove('active');
+    }
+
+    this.updateStartButtonState();
+  }
+
+  async getFileSize() {
+    try {
+      const response = await fetch(this.#downloadFile, {
+        method: 'HEAD',
+        cache: 'no-cache'
+      });
+
+      if (!response.ok) return 0;
+
+      const contentLength = response.headers.get('Content-Length');
+      return contentLength ? parseInt(contentLength) : 0;
+    } catch (error) {
+      console.warn('Could not determine file size:', error);
+      return 0;
+    }
+  }
+}
+
+// Initialize the app when DOM is ready
+document.addEventListener('DOMContentLoaded', () => {
+  window.dataWaster = new DataWaster();
+});
+
+
+================================================================================
+FILE: data-waste.bin
+SIZE: 102400 KB
+MODIFIED: 06/16/2026 09:36:28
+================================================================================
+
+[BINARY FILE — 102400 KB, contents omitted]
+
+
+================================================================================
+FILE: digitalWaste.js
+SIZE: 2.49 KB
+MODIFIED: 06/16/2026 09:36:28
+================================================================================
+
+
+(function(root, factory) {
+  if (typeof define === 'function' && define.amd) {
+    define([], factory);
+  } else if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    root.digitalWaste = factory();
+  }
+}(typeof self !== 'undefined' ? self : this, function() {
+
+  const MB = 1024 * 1024;
+  function digitalWaste(size = 100 * MB, progressCallback = null) {
+    const bufferSize = Math.max(1, size);
+
+    const buffer = new ArrayBuffer(bufferSize);
+    const view = new Uint8Array(buffer);
+
+    const chunkSize = 65536;
+    const totalChunks = Math.ceil(bufferSize / chunkSize);
+
+    for (let i = 0; i < totalChunks; i++) {
+      const start = i * chunkSize;
+      const end = Math.min(start + chunkSize, bufferSize);
+      const chunk = view.subarray(start, end);
+
+      if (typeof window !== 'undefined' && window.crypto) {
+        // Browser environment
+        window.crypto.getRandomValues(chunk);
+      } else if (typeof require === 'function') {
+        // Node.js environment
+        const crypto = require('crypto');
+        crypto.randomFillSync(chunk);
+      } else {
+        // Fallback (less secure but still high entropy)
+        for (let j = 0; j < chunk.length; j++) {
+          chunk[j] = Math.floor(Math.random() * 256);
+        }
+      }
+
+      if (progressCallback && typeof progressCallback === 'function') {
+        progressCallback({
+          bytesGenerated: end,
+          totalBytes: bufferSize,
+          percentComplete: Math.floor((end / bufferSize) * 100)
+        });
+      }
+    }
+
+    return buffer;
+  }
+
+  digitalWaste.saveToFile = function(filePath, size = 100 * MB, callback) {
+    if (typeof require !== 'function') {
+      throw new Error('saveToFile is only available in Node.js environment');
+    }
+
+    const fs = require('fs');
+    const buffer = digitalWaste(size);
+    fs.writeFile(filePath, Buffer.from(buffer), callback);
+  };
+
+  digitalWaste.download = function(filename = 'data-waste.bin', size = 100 * MB) {
+    if (typeof window === 'undefined') {
+      throw new Error('download is only available in browser environment');
+    }
+
+    const buffer = digitalWaste(size);
+    const blob = new Blob([buffer], { type: 'application/octet-stream' });
+
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = filename;
+    link.click();
+
+    setTimeout(() => URL.revokeObjectURL(link.href), 100);
+  };
+
+  return digitalWaste;
+}));
+
+
+================================================================================
+FILE: export.ps1
+SIZE: 13.73 KB
+MODIFIED: 06/16/2026 09:42:01
+================================================================================
+
+#Requires -Version 7.0
+<#
+.SYNOPSIS
+    Exports project files to a single dump file, formats the code, then commits
+    and pushes everything to mine.
+
+.DESCRIPTION
+    Full workflow (each step timestamped):
+      1. Push-Location into the project directory
+      2. Ensure git user.name / user.email are configured (local repo scope)
+      3. dotnet format (optional, skippable)
+      4. Export files to docs/llm/dump.txt
+           - includes EVERY tracked (and untracked-but-not-ignored) file
+           - excludes only the docs/llm directory (where this dump is written)
+           - binary files are still listed, but their bytes are omitted
+           - output opens with a visual directory TREE
+      5. git status / add / commit / push mine --all / remote show mine
+      6. Pop-Location back to the mineal directory (always, via finally)
+
+.EXAMPLE
+    .\export.ps1
+    .\export.ps1 -ProjectPath "D:\DEV\personal\data-waster" -SkipFormat
+    .\export.ps1 -SkipGit          # export only, no commit/push
+#>
+
+[CmdletBinding()]
+param(
+    [string]$ProjectPath   = "D:\DEV\personal\data-waster",
+    [string]$OutputFile    = "docs/llm/dump.txt",
+    [string]$CommitMessage = "add all files",
+    [string]$GitUserName   = "kushal",
+    [string]$GitUserEmail  = "collabskus@gmail.com",
+    [string]$Remote        = "mine",
+    [switch]$SkipFormat,
+    [switch]$SkipGit
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# ── Configuration ──────────────────────────────────────────────────────────────
+
+# Directory prefixes excluded from BOTH the tree and the file contents.
+# docs/llm is excluded because the dump itself is written there — including it
+# would embed a previous copy of the dump inside itself.
+$ExcludeDirectories = @("docs/llm")
+
+# Optional extra path globs to skip (matched against the forward-slash path).
+# Empty by default, so EVERYTHING in git is exported. Enable to cut noise, e.g.:
+#   "src/data-waster.Frontend/yarn.lock"
+#   "src/data-waster.Frontend/src/api/*"      # generated Orval API client
+$ExcludePathGlobs = @()
+
+# Extensions whose bytes are not text. These files are still listed in the tree
+# and still get a content entry, but their raw bytes are omitted. A NUL-byte
+# scan (below) catches anything not listed here. NOTE: svg is text, so it is
+# intentionally absent and will be dumped in full.
+$BinaryExtensions = @(
+    "png", "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tiff",
+    "pdf", "zip", "gz", "tar", "7z", "rar",
+    "dll", "exe", "pdb", "so", "dylib",
+    "woff", "woff2", "ttf", "otf", "eot",
+    "mp3", "mp4", "mov", "avi", "wav", "ogg",
+    "snk", "p12", "pfx"
+)
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+function Write-Timestamp {
+    Write-Host (Get-Date -Format "yyyy-MM-dd-HH-mm-ss") -ForegroundColor DarkGray
+}
+
+function Write-Step {
+    param([string]$Message)
+    Write-Timestamp
+    Write-Host ">> $Message" -ForegroundColor Magenta
+}
+
+function Invoke-Git {
+    param(
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [switch]$AllowFailure
+    )
+    & git @Arguments
+    if ($LASTEXITCODE -ne 0 -and -not $AllowFailure) {
+        throw "git $($Arguments -join ' ') failed with exit code $LASTEXITCODE"
+    }
+}
+
+function Test-PathExcluded {
+    param([Parameter(Mandatory)][string]$RelativePath)
+    $norm = $RelativePath -replace '\\', '/'
+    foreach ($d in $ExcludeDirectories) {
+        $dd = $d.TrimEnd('/')
+        if ($norm -eq $dd -or $norm -like "$dd/*") { return $true }
+    }
+    foreach ($g in $ExcludePathGlobs) {
+        if ($norm -like $g) { return $true }
+    }
+    return $false
+}
+
+function Test-FileIsBinary {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [string]$Extension = ''
+    )
+    if ($BinaryExtensions -contains $Extension) { return $true }
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $buffer = [byte[]]::new(8192)
+            $read   = $stream.Read($buffer, 0, $buffer.Length)
+            for ($b = 0; $b -lt $read; $b++) {
+                if ($buffer[$b] -eq 0) { return $true }   # NUL byte => binary
+            }
+        }
+        finally { $stream.Dispose() }
+    }
+    catch {
+        return $false
+    }
+    return $false
+}
+
+# Build a nested ordered-dictionary tree from a flat list of "/"-separated paths.
+function ConvertTo-FileTree {
+    param([string[]]$Paths = @())
+    $root = [ordered]@{}
+    foreach ($path in $Paths) {
+        $parts = @(($path -replace '\\', '/') -split '/' | Where-Object { $_ -ne '' })
+        $node  = $root
+        for ($k = 0; $k -lt $parts.Count; $k++) {
+            $part   = $parts[$k]
+            $isLeaf = ($k -eq $parts.Count - 1)
+            if ($isLeaf) {
+                if (-not $node.Contains($part)) { $node[$part] = $null }   # file
+            }
+            else {
+                if (-not $node.Contains($part) -or
+                    $node[$part] -isnot [System.Collections.Specialized.OrderedDictionary]) {
+                    $node[$part] = [ordered]@{}
+                }
+                $node = $node[$part]
+            }
+        }
+    }
+    return $root
+}
+
+# Render the tree into the StringBuilder using box-drawing connectors.
+# Directories are listed first, then files, each group sorted alphabetically.
+function Write-FileTree {
+    param(
+        [Parameter(Mandatory)][System.Collections.Specialized.OrderedDictionary]$Node,
+        [Parameter(Mandatory)][System.Text.StringBuilder]$Builder,
+        [string]$Prefix = ''
+    )
+    $dirNames  = @($Node.Keys | Where-Object { $Node[$_] -is    [System.Collections.Specialized.OrderedDictionary] } | Sort-Object)
+    $fileNames = @($Node.Keys | Where-Object { $Node[$_] -isnot [System.Collections.Specialized.OrderedDictionary] } | Sort-Object)
+    $names     = @($dirNames) + @($fileNames)
+
+    for ($idx = 0; $idx -lt $names.Count; $idx++) {
+        $name   = $names[$idx]
+        $isLast = ($idx -eq $names.Count - 1)
+        $isDir  = $Node[$name] -is [System.Collections.Specialized.OrderedDictionary]
+        $branch = if ($isLast) { '└── ' } else { '├── ' }
+        $label  = if ($isDir)  { "$name/" } else { $name }
+        [void]$Builder.AppendLine("$Prefix$branch$label")
+        if ($isDir) {
+            $childPrefix = $Prefix + $(if ($isLast) { '    ' } else { '│   ' })
+            Write-FileTree -Node $Node[$name] -Builder $Builder -Prefix $childPrefix
+        }
+    }
+}
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+Push-Location $ProjectPath
+try {
+    $ResolvedRoot = (Resolve-Path ".").Path
+    $RepoName     = Split-Path $ResolvedRoot -Leaf
+
+    # ── Step 0: Sanity check — are we in a git repo? ─────────────────────────
+    Write-Step "Verifying git repository at $ResolvedRoot"
+    git rev-parse --is-inside-work-tree *> $null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Not a git repository: $ResolvedRoot"
+    }
+
+    # ── Step 1: Ensure git identity is configured (local scope) ─────────────
+    if (-not $SkipGit) {
+        Write-Step "Ensuring git identity (local repo config)"
+        $currentEmail = git config user.email
+        $currentName  = git config user.name
+        if (-not $currentEmail) { Invoke-Git @('config', 'user.email', $GitUserEmail) }
+        if (-not $currentName)  { Invoke-Git @('config', 'user.name',  $GitUserName)  }
+        Write-Host "  user.name  = $(git config user.name)"  -ForegroundColor DarkCyan
+        Write-Host "  user.email = $(git config user.email)" -ForegroundColor DarkCyan
+    }
+
+    # ── Step 2: dotnet format ────────────────────────────────────────────────
+    if (-not $SkipFormat) {
+        Write-Step "Running dotnet format"
+        dotnet format
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "dotnet format exited with code $LASTEXITCODE — continuing anyway"
+        }
+    }
+
+    # ── Step 3: Export ───────────────────────────────────────────────────────
+    Write-Step "Starting project export"
+    Write-Host "Project Path: $ResolvedRoot" -ForegroundColor Yellow
+    Write-Host "Output File:  $OutputFile"   -ForegroundColor Yellow
+
+    $OutputPath = Join-Path $ResolvedRoot $OutputFile
+    $outputDir  = Split-Path $OutputPath -Parent
+    if (-not (Test-Path $outputDir)) {
+        New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
+    }
+
+    Write-Host "Querying git for files..." -ForegroundColor Cyan
+    # --cached  => tracked files
+    # --others --exclude-standard => untracked files that are NOT gitignored
+    #   (these get committed by 'git add .' below, so we dump them too)
+    $gitFiles = git ls-files --cached --others --exclude-standard
+    if ($LASTEXITCODE -ne 0) {
+        throw "git ls-files failed."
+    }
+
+    # Everything git knows about, minus the configured exclusions.
+    $TrackedPaths = $gitFiles |
+        Where-Object { $_ -and -not (Test-PathExcluded $_) } |
+        Sort-Object -Unique
+
+    # Resolve to objects with metadata; keep only paths that exist on disk.
+    $AllFiles = @(
+        foreach ($rel in $TrackedPaths) {
+            $full = Join-Path $ResolvedRoot $rel
+            if (Test-Path -LiteralPath $full) {
+                $name = Split-Path $rel -Leaf
+                $ext  = if ($name -like '*.*') { ($name -replace '^.*\.', '').ToLower() } else { '' }
+                [PSCustomObject]@{ Relative = $rel; Full = $full; Extension = $ext }
+            }
+        }
+    )
+
+    Write-Host "Found $($AllFiles.Count) files to export" -ForegroundColor Green
+
+    # Build the dump with a StringBuilder, then write once (fast + atomic-ish)
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.AppendLine(@"
+===============================================================================
+ASP.NET PROJECT EXPORT  (git-tracked files)
+Generated: $(Get-Date)
+Project Path: $ResolvedRoot
+Excluded:   $($ExcludeDirectories -join ', ')
+===============================================================================
+
+DIRECTORY TREE:
+===============
+"@)
+
+    [void]$sb.AppendLine("$RepoName/")
+    $tree = ConvertTo-FileTree -Paths $AllFiles.Relative
+    Write-FileTree -Node $tree -Builder $sb
+
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("FILE CONTENTS:")
+    [void]$sb.AppendLine("==============")
+    [void]$sb.AppendLine()
+
+    $i = 0
+    $sep = "=" * 80
+    foreach ($f in $AllFiles) {
+        $i++
+        Write-Host "Processing ($i/$($AllFiles.Count)): $($f.Relative)" -ForegroundColor White
+        $info = Get-Item -LiteralPath $f.Full
+
+        [void]$sb.AppendLine($sep)
+        [void]$sb.AppendLine("FILE: $($f.Relative)")
+        [void]$sb.AppendLine("SIZE: $([math]::Round($info.Length / 1KB, 2)) KB")
+        [void]$sb.AppendLine("MODIFIED: $($info.LastWriteTime)")
+        [void]$sb.AppendLine($sep)
+        [void]$sb.AppendLine()
+
+        if (Test-FileIsBinary -Path $f.Full -Extension $f.Extension) {
+            [void]$sb.AppendLine("[BINARY FILE — $([math]::Round($info.Length / 1KB, 2)) KB, contents omitted]")
+        }
+        else {
+            try {
+                $content = Get-Content -LiteralPath $f.Full -Raw -ErrorAction Stop
+                if ($content) { [void]$sb.AppendLine($content) }
+                else          { [void]$sb.AppendLine("[EMPTY FILE]") }
+            }
+            catch {
+                [void]$sb.AppendLine("[ERROR READING FILE: $($_.Exception.Message)]")
+            }
+        }
+        [void]$sb.AppendLine()
+        [void]$sb.AppendLine()
+    }
+
+    [void]$sb.AppendLine(@"
+===============================================================================
+EXPORT COMPLETED: $(Get-Date)
+Total Files Exported: $i
+Output File: $OutputPath
+===============================================================================
+"@)
+
+    [System.IO.File]::WriteAllText($OutputPath, $sb.ToString(), [System.Text.UTF8Encoding]::new($false))
+
+    Write-Host "`nExport completed!" -ForegroundColor Green
+    Write-Host "Total files exported: $i" -ForegroundColor Green
+    Write-Host "Output file size: $([math]::Round((Get-Item $OutputPath).Length / 1KB, 2)) KB" -ForegroundColor Cyan
+
+    # ── Step 4: Git status / add / commit / push ─────────────────────────────
+    if (-not $SkipGit) {
+        Write-Step "git status"
+        Invoke-Git @('status')
+
+        Write-Step "git add ."
+        Invoke-Git @('add', '.')
+
+        Write-Step "git commit"
+        $pending = git status --porcelain
+        if ($pending) {
+            Invoke-Git @('commit', '--message', $CommitMessage)
+        }
+        else {
+            Write-Host "Nothing to commit, working tree clean" -ForegroundColor Yellow
+        }
+
+        Write-Step "git push $Remote --all"
+        Invoke-Git @('push', $Remote, '--all')
+
+        Write-Step "git remote show $Remote"
+        Invoke-Git @('remote', 'show', $Remote)
+    }
+
+    Write-Timestamp
+    Write-Host "All done." -ForegroundColor Green
+}
+finally {
+    # Always return to the mineal directory, even on error
+    Pop-Location
+}
+
+
+
+================================================================================
+FILE: generate.js
+SIZE: 0.25 KB
+MODIFIED: 06/16/2026 09:36:28
+================================================================================
+
+const digitalWaste = require('./digitalWaste');
+
+const MB = 1024 * 1024;
+const sizeInBytes = 100 * MB;
+digitalWaste.saveToFile('./data-waste.bin', sizeInBytes, (err) => {
+  if (err) throw err;
+  console.log('Large file created successfully');
+});
+
+
+
+================================================================================
+FILE: index.html
+SIZE: 7.99 KB
+MODIFIED: 06/16/2026 09:36:28
+================================================================================
+
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Data waster</title>
+
+  <meta name="title" content="Data waster - waste your data">
+  <meta name="description" content="The fastest and the most efficient way to waste your valuable mobile data">
+  <meta name="keywords" content="network usage, download speed, upload speed, network performance">
+  <meta name="author" content="HLETRD">
+  <meta name="robots" content="index, follow">
+  <link rel="canonical" href="https://hletrd.github.io/data-waster/">
+
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://hletrd.github.io/data-waster/">
+  <meta property="og:title" content="Data waster - waste your data">
+  <meta property="og:description" content="The fastest and the most efficient way to waste your valuable mobile data">
+  <meta property="og:image" content="https://hletrd.github.io/data-waster/og-image.jpg">
+  <meta property="og:site_name" content="Data waster">
+
+  <meta property="twitter:card" content="summary_large_image">
+  <meta property="twitter:url" content="https://hletrd.github.io/data-waster/">
+  <meta property="twitter:title" content="Data waster - waste your data">
+  <meta property="twitter:description" content="The fastest and the most efficient way to waste your valuable mobile data">
+  <meta property="twitter:image" content="https://hletrd.github.io/data-waster/og-image.jpg">
+
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.6/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-4Q6Gf2aSP4eDXB8Miphtr37CMZZQ5oXLH2yaXMJ2w8e2ZtHTl7GptT4jmndRuHDT" crossorigin="anonymous">
+
+  <style>
+    .value-number {
+      font-weight: 700 !important;
+    }
+    .form-range {
+      width: 100%;
+    }
+    .form-range::-webkit-slider-thumb {
+      cursor: pointer;
+    }
+    .form-control {
+      text-align: right;
+    }
+    #uploadProgress, #downloadProgress {
+      height: 5px;
+      transition: width 0.1s ease;
+    }
+    @media (max-width: 768px) {
+      #title {
+        font-size: 2.5rem;
+      }
+    }
+    @media (prefers-color-scheme: dark) {
+      body {
+        background-color: #121212;
+        color: #e1e1e1;
+      }
+      .bg-body-tertiary {
+        background-color: #242424 !important;
+      }
+      .text-body-secondary {
+        color: #adb5bd !important;
+      }
+      .form-control {
+        background-color: #333;
+        color: #e1e1e1;
+        border-color: #444;
+      }
+      .form-control:focus {
+        background-color: #333;
+        color: #e1e1e1;
+      }
+      .border-top {
+        border-color: #444 !important;
+      }
+      .text-muted {
+        color: #adb5bd !important;
+      }
+    }
+  </style>
+
+  <script src="./digitalWaste.js" defer></script>
+  <script src="./app.js" defer></script>
+
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "WebApplication",
+      "name": "Data waster",
+      "url": "https://hletrd.github.io/data-waster/",
+      "description": "The fastest and the most efficient way to waste your valuable mobile data",
+      "applicationCategory": "UtilityApplication",
+      "operatingSystem": "Any",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
+      "author": {
+        "@type": "Person",
+        "name": "HLETRD"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="container py-2 py-md-4">
+    <div class="p-3 p-md-5 mb-4 bg-body-tertiary rounded-3">
+      <div class="container-fluid py-2 py-md-3">
+        <h1 class="display-5 fw-bold" id="title">Data waster</h1>
+        <p class="col-md-12 fs-4" id="desc">The fastest and most efficient way to waste your valuable mobile data.</p>
+        <hr>
+
+        <div class="row mb-3">
+          <div class="col-md-6 mb-3 d-flex align-items-center">
+            <div class="d-flex gap-2">
+              <button type="button" class="btn btn-outline-primary active" id="downloadOption" data-active="true">
+                <span id="downloadLabel">Download</span>
+              </button>
+              <button type="button" class="btn btn-outline-success" id="uploadOption" data-active="false">
+                <span id="uploadLabel">Upload</span>
+              </button>
+            </div>
+            <small class="text-muted ms-3" id="toggleHint">Select at least one direction</small>
+          </div>
+        </div>
+
+        <div class="row mb-3">
+          <div class="col-md-6 mb-2 mb-md-0">
+            <label for="dataSize" class="form-label" id="sizeLabel">Data size (MB, 0 for infinite):</label>
+            <input type="number" class="form-control" id="dataSize" value="10000" min="0" max="10000000">
+          </div>
+          <div class="col-md-6 mt-1 mt-md-0">
+            <div class="d-flex align-items-center">
+              <label for="threadCount" class="form-label me-2" id="threadLabel">Concurrent connections:</label>
+              <span id="threadValue" class="fw-bold" style="position: relative; top: -4px;"></span>
+            </div>
+            <input type="range" class="form-range" id="threadCount" min="1" max="64" value="16" style="margin-top: 6px;">
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="col-12 mb-3">
+            <button class="btn btn-primary btn-lg w-100" type="button" id="startButton">Start</button>
+          </div>
+        </div>
+
+        <div class="row mb-2">
+          <div class="col-12">
+            <div class="progress-stacked" style="height: 8px;">
+              <div class="progress h-100" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" style="width: 0%">
+                <div class="progress-bar bg-primary h-100" id="downloadProgress"></div>
+              </div>
+              <div class="progress h-100" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" style="width: 0%">
+                <div class="progress-bar bg-success h-100" id="uploadProgress"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="row mb-4">
+          <div class="col-12 mb-2">
+            <div class="d-flex justify-content-between align-items-center">
+              <div>
+                <span class="value-number" id="totalBytesProcessed">0</span>
+                <span id="totalProgressLabel">MB total</span>
+              </div>
+              <div class="text-end">
+                <span class="value-number" id="totalTransferSpeed">0</span>
+                <span id="totalSpeedLabel">MB/sec</span>
+              </div>
+            </div>
+          </div>
+          <div class="col-md-6">
+            <div class="d-flex align-items-center">
+              <div class="me-2">
+                <svg width="12" height="12"><rect width="12" height="12" style="fill:#0d6efd" /></svg>
+              </div>
+              <div>
+                <span class="value-number" id="bytesDownloaded">0</span>
+                <span id="downloadProgressLabel">MB downloaded</span>
+              </div>
+            </div>
+          </div>
+          <div class="col-md-6 text-md-end">
+            <div class="d-flex align-items-center justify-content-md-end">
+              <div class="me-2">
+                <svg width="12" height="12"><rect width="12" height="12" style="fill:#198754" /></svg>
+              </div>
+              <div>
+                <span class="value-number" id="bytesUploaded">0</span>
+                <span id="uploadProgressLabel">MB uploaded</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="col-12">
+            <p id="statusMessage" class="text-warning"></p>
+          </div>
+        </div>
+
+        <footer class="pt-3 mt-4 text-body-secondary border-top">
+          Created &amp; maintained by HLETRD
+        </footer>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
+
+
+================================================================================
+FILE: langs-en.json
+SIZE: 0.72 KB
+MODIFIED: 06/16/2026 09:36:28
+================================================================================
+
+{
+  "title": "Data waster",
+  "desc": "The fastest and most efficient way to waste your valuable mobile data.",
+  "downloadLabel": "Download",
+  "uploadLabel": "Upload",
+  "sizeLabel": "Data size (MB, 0 for infinite):",
+  "threadLabel": "Concurrent connections:",
+  "startButton": "Start",
+  "stopButton": "Stop",
+  "totalProgressLabel": "MB total",
+  "downloadProgressLabel": "MB downloaded",
+  "uploadProgressLabel": "MB uploaded",
+  "totalSpeedLabel": "MB/sec",
+  "toggleHint": "Select at least one direction",
+  "invalidSizeError": "Please enter a valid data size.",
+  "slowNetworkWarning": "Your network is not fast enough to efficiently waste your data.",
+  "completionMessage": "Completed {mode} of {size} MB"
+}
+
+
+================================================================================
+FILE: langs-ko.json
+SIZE: 0.8 KB
+MODIFIED: 06/16/2026 09:36:28
+================================================================================
+
+{
+  "title": "데이터 낭비기",
+  "desc": "소중한 데이터를 낭비할 수 있는 가장 빠르고 효율적인 방법.",
+  "downloadLabel": "다운로드",
+  "uploadLabel": "업로드",
+  "sizeLabel": "총 데이터 용량 (MB):",
+  "threadLabel": "동시 연결 수:",
+  "startButton": "시작",
+  "stopButton": "정지",
+  "totalProgressLabel": "MB 사용",
+  "downloadProgressLabel": "MB 다운로드됨",
+  "uploadProgressLabel": "MB 업로드됨",
+  "totalSpeedLabel": "MB/s",
+  "toggleHint": "데이터 방향을 하나 이상 선택하세요",
+  "invalidSizeError": "데이터 크기가 잘못되었습니다.",
+  "slowNetworkWarning": "네트워크가 데이터를 효율적으로 낭비할 만큼 충분히 빠르지 않습니다.",
+  "completionMessage": "{size} MB {mode} 완료"
+}
+
+
+================================================================================
+FILE: LICENSE
+SIZE: 1.06 KB
+MODIFIED: 06/16/2026 09:36:27
+================================================================================
+
+MIT License
+
+Copyright (c) 2017 Jiyong Youn
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+
+================================================================================
+FILE: package.json
+SIZE: 0.34 KB
+MODIFIED: 06/16/2026 09:36:28
+================================================================================
+
+{
+  "name": "data-waster",
+  "version": "1.0.0",
+  "description": "The fastest and the most efficient way to waste your valuable mobile data",
+  "main": ".js",
+  "scripts": {
+    "start": "node generate.js"
+  },
+  "keywords": [
+    "entropy",
+    "testing",
+    "data",
+    "random"
+  ],
+  "author": "hletrd",
+  "license": "MIT"
+}
+
+
+================================================================================
+FILE: README.md
+SIZE: 0.24 KB
+MODIFIED: 06/16/2026 09:36:27
+================================================================================
+
+## Data waster
+
+* The fastest and the most efficient way to waste your valuable mobile data
+* Uses cryptographic random data to ensure high entropy, resisting modern compression algorithms
+
+* [Demo](https://hletrd.github.io/data-waster/)
+
+
+
+================================================================================
+FILE: robots.txt
+SIZE: 0.02 KB
+MODIFIED: 06/16/2026 09:36:28
+================================================================================
+
+User-agent: *
+Allow: /
+
+
+
+================================================================================
+FILE: wastebin.html
+SIZE: 0.3 KB
+MODIFIED: 06/16/2026 09:36:28
+================================================================================
+
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Data waster - Upload Endpoint</title>
+</head>
+<body>
+  <h1>Welcome to the wastebin!</h1>
+  <p>This is a simple page that accepts data uploads.</p>
+</body>
+</html>
+
+
+
+===============================================================================
+EXPORT COMPLETED: 06/16/2026 09:42:08
+Total Files Exported: 14
+Output File: D:\DEV\personal\data-waster\docs\llm\dump.txt
+===============================================================================
