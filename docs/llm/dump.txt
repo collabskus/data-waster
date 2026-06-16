@@ -1,6 +1,6 @@
 ===============================================================================
 ASP.NET PROJECT EXPORT  (git-tracked files)
-Generated: 06/16/2026 12:38:44
+Generated: 06/16/2026 13:00:55
 Project Path: D:\DEV\personal\data-waster
 Excluded:   docs/llm
 ===============================================================================
@@ -43,8 +43,8 @@ package-lock.json
 
 ================================================================================
 FILE: app.js
-SIZE: 34.9 KB
-MODIFIED: 06/16/2026 11:02:42
+SIZE: 47.67 KB
+MODIFIED: 06/16/2026 13:00:20
 ================================================================================
 
 (function () {
@@ -74,14 +74,30 @@ MODIFIED: 06/16/2026 11:02:42
   }
 
   /**
+   * Report an unexpected error to Sentry if the SDK is present. Expected,
+   * by-design failures (e.g. the network errors that happen while wasting
+   * data) are intentionally NOT routed here. Telemetry must never throw.
+   */
+  function captureError(error, context) {
+    try {
+      if (window.Sentry && typeof window.Sentry.captureException === 'function') {
+        window.Sentry.captureException(error, context ? { extra: context } : undefined);
+      }
+    } catch {
+      /* never let telemetry break the app */
+    }
+  }
+
+  /**
    * Crash-safe localStorage wrapper using a two-phase (staging -> main) commit.
    *
    * Every value is wrapped with a checksum. A write first lands in a staging
    * slot and is read back to confirm it round-tripped; only then is it promoted
-   * to the main slot, and the staging slot is cleared. On read, a slot whose
-   * checksum does not match is treated as corrupt and skipped, so we always fall
-   * back to the last fully committed copy. This guarantees the stored history is
-   * never left half-written or unparseable.
+   * to the main slot, and the staging slot is cleared. If any step throws (for
+   * example, the quota is exceeded), the staging slot is rolled back so the
+   * last fully committed copy in the main slot is never disturbed. On read, a
+   * slot whose checksum does not match is treated as corrupt and skipped, so we
+   * always fall back to the last good copy.
    */
   class TwoPhaseStore {
     #mainKey;
@@ -175,15 +191,26 @@ MODIFIED: 06/16/2026 11:02:42
     save(value) {
       const envelope = TwoPhaseStore.#wrap(value);
 
-      // Phase 1: write to staging and confirm it round-trips.
-      window.localStorage.setItem(this.#stagingKey, envelope);
-      if (window.localStorage.getItem(this.#stagingKey) !== envelope) {
-        throw new Error('Staging write could not be verified');
-      }
+      try {
+        // Phase 1: write to staging and confirm it round-trips.
+        window.localStorage.setItem(this.#stagingKey, envelope);
+        if (window.localStorage.getItem(this.#stagingKey) !== envelope) {
+          throw new Error('Staging write could not be verified');
+        }
 
-      // Phase 2: promote to main, then clear staging.
-      window.localStorage.setItem(this.#mainKey, envelope);
-      window.localStorage.removeItem(this.#stagingKey);
+        // Phase 2: promote to main, then clear staging.
+        window.localStorage.setItem(this.#mainKey, envelope);
+        window.localStorage.removeItem(this.#stagingKey);
+      } catch (error) {
+        // Roll back staging so a failed write never leaves a half-written copy.
+        // The main slot still holds the previous good commit.
+        try {
+          window.localStorage.removeItem(this.#stagingKey);
+        } catch {
+          /* ignore */
+        }
+        throw error;
+      }
     }
 
     clear() {
@@ -294,11 +321,47 @@ MODIFIED: 06/16/2026 11:02:42
       this.clearHistoryButton = document.getElementById('clearHistoryButton');
       this.storageNoteElement = document.getElementById('storageNote');
 
+      // Import / export modal
+      this.importExportButton = document.getElementById('importExportButton');
+      this.ioModal = document.getElementById('ioModal');
+      this.ioExportText = document.getElementById('ioExportText');
+      this.ioImportText = document.getElementById('ioImportText');
+      this.ioCopyButton = document.getElementById('ioCopyButton');
+      this.ioDownloadButton = document.getElementById('ioDownloadButton');
+      this.ioPasteButton = document.getElementById('ioPasteButton');
+      this.ioFileInput = document.getElementById('ioFileInput');
+      this.ioReplaceButton = document.getElementById('ioReplaceButton');
+      this.ioMergeButton = document.getElementById('ioMergeButton');
+      this.ioStatus = document.getElementById('ioStatus');
+      this.ioCloseButtons = document.querySelectorAll('[data-io-close]');
+
       this.startButton.addEventListener('click', () => this.toggleOperation());
       this.threadCountInput.addEventListener('input', () => this.updateThreadValue());
       this.downloadOption.addEventListener('click', () => this.toggleDownloadOption());
       this.uploadOption.addEventListener('click', () => this.toggleUploadOption());
       this.clearHistoryButton.addEventListener('click', () => this.clearHistory());
+
+      if (this.importExportButton) {
+        this.importExportButton.addEventListener('click', () => this.openImportExport());
+      }
+      this.ioCloseButtons.forEach((btn) => btn.addEventListener('click', () => this.closeImportExport()));
+      if (this.ioModal) {
+        // Close when the backdrop (the dialog element itself) is clicked.
+        this.ioModal.addEventListener('click', (event) => {
+          if (event.target === this.ioModal) this.closeImportExport();
+        });
+      }
+      if (this.ioCopyButton) this.ioCopyButton.addEventListener('click', () => this.copyExport());
+      if (this.ioDownloadButton) this.ioDownloadButton.addEventListener('click', () => this.downloadExport());
+      if (this.ioPasteButton) this.ioPasteButton.addEventListener('click', () => this.pasteImport());
+      if (this.ioFileInput) {
+        this.ioFileInput.addEventListener('change', (event) => {
+          const file = event.target.files && event.target.files[0];
+          this.loadImportFromFile(file);
+        });
+      }
+      if (this.ioReplaceButton) this.ioReplaceButton.addEventListener('click', () => this.applyImport('replace'));
+      if (this.ioMergeButton) this.ioMergeButton.addEventListener('click', () => this.applyImport('merge'));
 
       this.#store = new TwoPhaseStore('data-waster:history');
       this.#history = this.#store.load([]);
@@ -334,6 +397,7 @@ MODIFIED: 06/16/2026 11:02:42
           this.#lang = await fallbackResponse.json();
         } catch (e) {
           console.error('Could not load fallback language file:', e);
+          captureError(e, { where: 'loadLanguage' });
         }
       }
     }
@@ -356,7 +420,21 @@ MODIFIED: 06/16/2026 11:02:42
         finishedLabel: 'finishedLabel',
         historyTitle: 'historyTitle',
         clearHistoryButton: 'clearHistoryLabel',
-        historyEmpty: 'historyEmpty'
+        historyEmpty: 'historyEmpty',
+        // Import / export modal
+        importExportLabel: 'importExportLabel',
+        ioModalTitle: 'ioModalTitle',
+        ioExportHeading: 'ioExportHeading',
+        ioExportHelp: 'ioExportHelp',
+        ioCopyLabel: 'ioCopyLabel',
+        ioDownloadLabel: 'ioDownloadLabel',
+        ioImportHeading: 'ioImportHeading',
+        ioImportHelp: 'ioImportHelp',
+        ioPasteLabel: 'ioPasteLabel',
+        ioFileLabel: 'ioFileLabel',
+        ioReplaceLabel: 'ioReplaceLabel',
+        ioMergeLabel: 'ioMergeLabel',
+        ioCloseLabel: 'ioCloseLabel'
       };
 
       Object.entries(elementsToTranslate).forEach(([key, id]) => {
@@ -365,6 +443,10 @@ MODIFIED: 06/16/2026 11:02:42
           element.textContent = this.#lang[key];
         }
       });
+
+      if (this.ioImportText && this.#lang.ioPlaceholder) {
+        this.ioImportText.setAttribute('placeholder', this.#lang.ioPlaceholder);
+      }
 
       if (this.startButton && this.#lang.startButton && !this.#running) {
         this.startButton.textContent = this.#lang.startButton;
@@ -417,6 +499,7 @@ MODIFIED: 06/16/2026 11:02:42
 
       if (!isInfiniteMode && (isNaN(this.#targetSize) || this.#targetSize < 0)) {
         this.statusMessage.textContent = this.#lang.invalidSizeError || 'Please enter a valid data size greater than 0 MB';
+        this.statusMessage.className = 'text-warning';
         return;
       }
 
@@ -484,7 +567,9 @@ MODIFIED: 06/16/2026 11:02:42
     }
 
     startDownload() {
-      const threadsToUse = this.#isUploadMode ? Math.floor(this.#threadCount / 2) : this.#threadCount;
+      const threadsToUse = this.#isUploadMode
+        ? Math.max(1, Math.floor(this.#threadCount / 2))
+        : this.#threadCount;
 
       this.getFileSize().then(fileSize => {
         let sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
@@ -529,8 +614,7 @@ MODIFIED: 06/16/2026 11:02:42
 
           const response = await fetch(url, {
             headers: {
-              'Range': `bytes=${start}-${end}`,
-              'Accept-Encoding': 'identity'
+              'Range': `bytes=${start}-${end}`
             },
             signal: controller.signal
           });
@@ -607,10 +691,7 @@ MODIFIED: 06/16/2026 11:02:42
           const url = `${this.#downloadFile}?t=${Date.now()}-${Math.random()}`;
 
           const response = await fetch(url, {
-            signal: controller.signal,
-            headers: {
-              'Accept-Encoding': 'identity'
-            }
+            signal: controller.signal
           });
 
           this.#firstResponseReceived = true;
@@ -656,19 +737,19 @@ MODIFIED: 06/16/2026 11:02:42
     }
 
     startUpload() {
-      const threadsToUse = this.#isDownloadMode ? Math.floor(this.#threadCount / 2) : this.#threadCount;
+      const threadsToUse = this.#isDownloadMode
+        ? Math.max(1, Math.floor(this.#threadCount / 2))
+        : this.#threadCount;
 
+      // Upload threads share the global byte counter and stop as soon as the
+      // target is reached (or run until stopped in infinite mode), so we simply
+      // start the threads — there is no meaningful per-thread size to assign.
       for (let i = 0; i < threadsToUse; i++) {
-        const sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
-        const threadSize = Math.min(sizePerThread, this.#targetSize - (i * sizePerThread));
-
-        if (threadSize > 0) {
-          this.uploadChunk(i, threadSize);
-        }
+        this.uploadChunk(i);
       }
     }
 
-    async uploadChunk(threadId, size) {
+    async uploadChunk(threadId) {
       if (!this.#running) return;
 
       const controller = new AbortController();
@@ -694,30 +775,36 @@ MODIFIED: 06/16/2026 11:02:42
           try {
             await fetch(url, {
               method: 'GET',
-              headers: {
-                'Content-Encoding': 'identity',
-                ...randomHeaders
-              },
+              headers: randomHeaders,
               signal: controller.signal
             });
-
-            this.#firstResponseReceived = true;
           } catch (fetchError) {
+            if (fetchError.name === 'AbortError') {
+              return;
+            }
             const errorMsg = fetchError.message || '';
             if (!(errorMsg.includes('CORS') ||
                   errorMsg.includes('NetworkError') ||
-                  errorMsg.includes('ERR_HTTP2_PROTOCOL_ERROR'))) {
+                  errorMsg.includes('ERR_HTTP2_PROTOCOL_ERROR') ||
+                  errorMsg.includes('Failed to fetch'))) {
               console.warn(`Upload error (continuing anyway): ${errorMsg}`);
             }
-
-            this.#firstResponseReceived = true;
           }
 
-          this.#bytesUploaded += totalTransferSize;
+          this.#firstResponseReceived = true;
+
+          // Count only up to the remaining target so the total lands exactly on
+          // it (infinite mode keeps counting every byte). This is what stops an
+          // upload-only run from overshooting and never finishing.
+          const bytesToCount = this.#targetSize === 0
+            ? totalTransferSize
+            : Math.min(totalTransferSize, Math.max(0, this.#targetSize - (this.#bytesDownloaded + this.#bytesUploaded)));
+
+          this.#bytesUploaded += bytesToCount;
 
           if (this.isComplete()) {
             this.completeOperation();
-            break;
+            return;
           }
         } catch (error) {
           if (error.name === 'AbortError') {
@@ -725,6 +812,7 @@ MODIFIED: 06/16/2026 11:02:42
           }
 
           console.warn(`Error in upload thread ${threadId}: ${error.message}`);
+          captureError(error, { where: 'uploadChunk', threadId });
         }
 
         if (this.#running && !this.isComplete()) {
@@ -749,9 +837,7 @@ MODIFIED: 06/16/2026 11:02:42
 
     isComplete() {
       if (this.#targetSize === 0) return false;
-
-      const totalBytes = this.#bytesDownloaded + this.#bytesUploaded;
-      return Math.abs(totalBytes - this.#targetSize) < 1;
+      return (this.#bytesDownloaded + this.#bytesUploaded) >= this.#targetSize;
     }
 
     completeOperation() {
@@ -933,17 +1019,63 @@ MODIFIED: 06/16/2026 11:02:42
       this.renderHistory();
     }
 
+    // Detect "storage is full" failures across browsers.
+    static #isQuotaError(error) {
+      if (!error) return false;
+      if (typeof DOMException !== 'undefined' && error instanceof DOMException) {
+        return error.name === 'QuotaExceededError' ||
+               error.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+               error.code === 22 ||
+               error.code === 1014;
+      }
+      return /quota/i.test(error.name || '') || /quota/i.test(error.message || '');
+    }
+
+    #setStorageNote(message) {
+      if (this.storageNoteElement) this.storageNoteElement.textContent = message || '';
+    }
+
     persistHistory() {
       try {
         this.#store.save(this.#history);
-        if (this.storageNoteElement) this.storageNoteElement.textContent = '';
+        this.#setStorageNote('');
+        return;
       } catch (error) {
-        console.warn('Could not save test history:', error);
-        if (this.storageNoteElement) {
-          this.storageNoteElement.textContent = this.#lang.storageUnavailable ||
-            'History could not be saved — storage may be full or disabled. Results will be lost on refresh.';
+        if (!DataWaster.#isQuotaError(error)) {
+          console.warn('Could not save test history:', error);
+          captureError(error, { where: 'persistHistory' });
+          this.#setStorageNote(this.#lang.storageUnavailable ||
+            'History could not be saved — storage may be full or disabled. Results will be lost on refresh.');
+          return;
         }
       }
+
+      // Storage is full: drop the oldest records (kept at the tail) and retry,
+      // so at least the most recent results are preserved.
+      while (this.#history.length > 0) {
+        this.#history.pop();
+        try {
+          this.#store.save(this.#history);
+          this.#setStorageNote(this.#history.length > 0
+            ? (this.#lang.storageTrimmed ||
+                'Storage was full — older results were removed so the latest ones could be saved.')
+            : (this.#lang.storageFull ||
+                'Storage is full — the latest result could not be saved.'));
+          return;
+        } catch (error) {
+          if (!DataWaster.#isQuotaError(error)) {
+            console.warn('Could not save test history:', error);
+            captureError(error, { where: 'persistHistory:trim' });
+            this.#setStorageNote(this.#lang.storageUnavailable ||
+              'History could not be saved — storage may be full or disabled. Results will be lost on refresh.');
+            return;
+          }
+          // Still over quota: keep trimming.
+        }
+      }
+
+      this.#setStorageNote(this.#lang.storageFull ||
+        'Storage is full — the latest result could not be saved.');
     }
 
     clearHistory() {
@@ -954,7 +1086,7 @@ MODIFIED: 06/16/2026 11:02:42
 
       this.#history = [];
       this.#store.clear();
-      if (this.storageNoteElement) this.storageNoteElement.textContent = '';
+      this.#setStorageNote('');
       this.renderHistory();
     }
 
@@ -1056,6 +1188,204 @@ MODIFIED: 06/16/2026 11:02:42
           el('div', { class: 'fw-semibold text-truncate', text: value, attrs: { title: value } })
         ]
       });
+    }
+
+    // ── Import / export ────────────────────────────────────────────────────
+
+    #exportPayload() {
+      return {
+        format: 'data-waster-history',
+        version: 1,
+        exportedAt: Date.now(),
+        count: this.#history.length,
+        records: this.#history
+      };
+    }
+
+    exportHistoryText() {
+      return JSON.stringify(this.#exportPayload(), null, 2);
+    }
+
+    setIoStatus(message, kind) {
+      if (!this.ioStatus) return;
+      this.ioStatus.textContent = message || '';
+      const tone = kind === 'success'
+        ? 'text-success'
+        : kind === 'warning'
+          ? 'text-warning'
+          : 'text-body-secondary';
+      this.ioStatus.className = message ? `small mb-0 ${tone}` : 'small mb-0';
+    }
+
+    openImportExport() {
+      if (!this.ioModal) return;
+
+      if (this.ioExportText) this.ioExportText.value = this.exportHistoryText();
+      if (this.ioImportText) this.ioImportText.value = '';
+      if (this.ioFileInput) this.ioFileInput.value = '';
+      this.setIoStatus('');
+
+      if (typeof this.ioModal.showModal === 'function') {
+        this.ioModal.showModal();
+      } else {
+        this.ioModal.setAttribute('open', '');
+      }
+    }
+
+    closeImportExport() {
+      if (!this.ioModal) return;
+      if (typeof this.ioModal.close === 'function') {
+        this.ioModal.close();
+      } else {
+        this.ioModal.removeAttribute('open');
+      }
+    }
+
+    async copyExport() {
+      if (!this.ioExportText) return;
+      const text = this.ioExportText.value;
+      try {
+        await navigator.clipboard.writeText(text);
+        this.setIoStatus(this.#lang.ioCopySuccess || 'Copied to clipboard.', 'success');
+      } catch {
+        // Clipboard write can be blocked; select the text so it can be copied by hand.
+        this.ioExportText.focus();
+        this.ioExportText.select();
+        this.setIoStatus(this.#lang.ioCopyFail || 'Press Ctrl/Cmd+C to copy the selected text.', 'warning');
+      }
+    }
+
+    downloadExport() {
+      if (!this.ioExportText) return;
+      const text = this.ioExportText.value;
+      const blob = new Blob([text], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `data-waster-history-${stamp}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      this.setIoStatus(this.#lang.ioDownloaded || 'Download started.', 'success');
+    }
+
+    async pasteImport() {
+      if (!this.ioImportText) return;
+      try {
+        const text = await navigator.clipboard.readText();
+        this.ioImportText.value = text;
+        this.setIoStatus('');
+      } catch {
+        // readText is not available in every browser (e.g. Firefox blocks it).
+        this.ioImportText.focus();
+        this.setIoStatus(this.#lang.ioPasteFail ||
+          'Couldn’t read the clipboard. Paste manually with Ctrl/Cmd+V.', 'warning');
+      }
+    }
+
+    async loadImportFromFile(file) {
+      if (!file || !this.ioImportText) return;
+      try {
+        this.ioImportText.value = await file.text();
+        this.setIoStatus('');
+      } catch {
+        this.setIoStatus(this.#lang.ioFileReadError || 'Couldn’t read that file.', 'warning');
+      }
+    }
+
+    // Coerce an arbitrary parsed object into a clean, known-shape record.
+    normalizeRecord(raw) {
+      const num = (value) => {
+        const n = Number(value);
+        return Number.isFinite(n) ? n : 0;
+      };
+
+      return {
+        startedAt: num(raw.startedAt) || Date.now(),
+        endedAt: num(raw.endedAt),
+        durationMs: Math.max(0, num(raw.durationMs)),
+        download: Boolean(raw.download),
+        upload: Boolean(raw.upload),
+        infinite: Boolean(raw.infinite),
+        targetMB: num(raw.targetMB),
+        totalMB: num(raw.totalMB),
+        downloadedMB: num(raw.downloadedMB),
+        uploadedMB: num(raw.uploadedMB),
+        avgSpeedMBps: num(raw.avgSpeedMBps),
+        threads: num(raw.threads),
+        completed: Boolean(raw.completed)
+      };
+    }
+
+    parseImportRecords(text) {
+      const data = JSON.parse(text); // may throw — caller handles it
+
+      let rawRecords;
+      if (Array.isArray(data)) {
+        rawRecords = data;
+      } else if (data && Array.isArray(data.records)) {
+        rawRecords = data.records;
+      } else if (data && typeof data === 'object') {
+        rawRecords = [data]; // a single record object
+      } else {
+        throw new Error('Unrecognized history format');
+      }
+
+      return rawRecords
+        .filter((item) => item && typeof item === 'object')
+        .map((item) => this.normalizeRecord(item));
+    }
+
+    applyImport(mode) {
+      if (!this.ioImportText) return;
+
+      const text = (this.ioImportText.value || '').trim();
+      if (!text) {
+        this.setIoStatus(this.#lang.ioImportEmpty || 'Nothing to import — paste your history first.', 'warning');
+        return;
+      }
+
+      let records;
+      try {
+        records = this.parseImportRecords(text);
+      } catch {
+        this.setIoStatus(this.#lang.ioImportInvalid || 'That doesn’t look like valid history data.', 'warning');
+        return;
+      }
+
+      if (records.length === 0) {
+        this.setIoStatus(this.#lang.ioImportNone || 'No records found to import.', 'warning');
+        return;
+      }
+
+      if (mode === 'merge') {
+        const seen = new Set();
+        const deduped = [];
+        for (const record of this.#history.concat(records)) {
+          const key = `${record.startedAt}|${record.endedAt}|${record.totalMB}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          deduped.push(record);
+        }
+        deduped.sort((a, b) => b.startedAt - a.startedAt);
+        this.#history = deduped.slice(0, this.#maxRecords);
+      } else {
+        const sorted = records.slice().sort((a, b) => b.startedAt - a.startedAt);
+        this.#history = sorted.slice(0, this.#maxRecords);
+      }
+
+      this.persistHistory();
+      this.renderHistory();
+
+      const count = this.#history.length;
+      const template = mode === 'merge'
+        ? (this.#lang.ioImportMerged || 'Merged — history now has {count} record(s).')
+        : (this.#lang.ioImportReplaced || 'Imported {count} record(s).');
+      this.setIoStatus(template.replace('{count}', String(count)), 'success');
     }
 
     formatDuration(ms) {
@@ -1559,8 +1889,8 @@ digitalWaste.saveToFile('./data-waste.bin', sizeInBytes, (err) => {
 
 ================================================================================
 FILE: index.html
-SIZE: 10.44 KB
-MODIFIED: 06/16/2026 11:51:34
+SIZE: 14.77 KB
+MODIFIED: 06/16/2026 13:00:31
 ================================================================================
 
 <!doctype html>
@@ -1599,6 +1929,24 @@ MODIFIED: 06/16/2026 11:51:34
       apply();
       media.addEventListener('change', apply);
     })();
+  </script>
+
+  <!--
+    Sentry configuration. This MUST be defined before the loader script below.
+    When window.sentryOnLoad exists, the loader skips its automatic init and
+    runs this callback instead, so we get to set our own options. The DSN is
+    injected by the loader, so there is no need to pass it to Sentry.init().
+  -->
+  <script>
+    window.sentryOnLoad = function () {
+      Sentry.init({
+        environment: (location.hostname === 'localhost' || location.hostname === '127.0.0.1')
+          ? 'development'
+          : 'production',
+        tracesSampleRate: 0.1,
+        sendDefaultPii: false
+      });
+    };
   </script>
   <script
       src="https://js.sentry-cdn.com/24cfe0a4c8ff685c534cab90bcd9e7eb.min.js"
@@ -1651,6 +1999,30 @@ MODIFIED: 06/16/2026 11:51:34
       #uploadProgress {
         transition: none;
       }
+    }
+
+    /* Import / export dialog. Themed with Bootstrap CSS variables so it
+       follows the active light/dark colour mode. */
+    .io-modal {
+      width: min(680px, 92vw);
+      max-height: 85vh;
+      overflow-y: auto;
+      padding: 1.25rem;
+      color: var(--bs-body-color);
+      background-color: var(--bs-body-bg);
+      border: 1px solid var(--bs-border-color);
+      border-radius: 0.5rem;
+      box-shadow: 0 1rem 3rem rgba(0, 0, 0, 0.3);
+    }
+    .io-modal::backdrop {
+      background: rgba(0, 0, 0, 0.5);
+    }
+    /* Override the right-aligned .form-control rule above for the JSON
+       text areas, which read far better left-aligned and monospaced. */
+    .io-textarea {
+      text-align: left;
+      font-family: var(--bs-font-monospace);
+      font-size: 0.85rem;
     }
   </style>
 
@@ -1803,9 +2175,14 @@ MODIFIED: 06/16/2026 11:51:34
           <span id="historyTitle">Test history</span>
           <span class="badge text-bg-secondary align-middle" id="historyCount">0</span>
         </h2>
-        <button type="button" class="btn btn-outline-danger btn-sm" id="clearHistoryButton">
-          <span id="clearHistoryLabel">Clear history</span>
-        </button>
+        <div class="d-flex gap-2">
+          <button type="button" class="btn btn-outline-secondary btn-sm" id="importExportButton">
+            <span id="importExportLabel">Import / export</span>
+          </button>
+          <button type="button" class="btn btn-outline-danger btn-sm" id="clearHistoryButton">
+            <span id="clearHistoryLabel">Clear history</span>
+          </button>
+        </div>
       </div>
       <p class="text-body-secondary mb-0" id="historyEmpty">No tests recorded yet. Run a test to see results here.</p>
       <div class="row row-cols-1 row-cols-sm-2 row-cols-lg-3 g-3" id="historyContainer"></div>
@@ -1816,6 +2193,60 @@ MODIFIED: 06/16/2026 11:51:34
       Created &amp; maintained by HLETRD
     </footer>
   </div>
+
+  <!-- Import / export history. Uses the native <dialog> element so no extra
+       JavaScript library is needed; app.js drives showModal()/close(). -->
+  <dialog id="ioModal" class="io-modal" aria-labelledby="ioModalTitle">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+      <h3 class="h5 mb-0" id="ioModalTitle">Import / export history</h3>
+      <button type="button" class="btn-close" aria-label="Close" data-io-close></button>
+    </div>
+
+    <section class="mb-4">
+      <h4 class="h6" id="ioExportHeading">Export</h4>
+      <p class="small text-body-secondary" id="ioExportHelp">Copy this text or download it as a file to back up your history.</p>
+      <textarea id="ioExportText" class="form-control io-textarea mb-2" rows="6" readonly spellcheck="false"></textarea>
+      <div class="d-flex flex-wrap gap-2">
+        <button type="button" class="btn btn-primary btn-sm" id="ioCopyButton">
+          <span id="ioCopyLabel">Copy</span>
+        </button>
+        <button type="button" class="btn btn-outline-primary btn-sm" id="ioDownloadButton">
+          <span id="ioDownloadLabel">Download .json</span>
+        </button>
+      </div>
+    </section>
+
+    <section class="mb-3">
+      <h4 class="h6" id="ioImportHeading">Import</h4>
+      <p class="small text-body-secondary" id="ioImportHelp">Paste exported history below, or load it from a file, then merge it with or replace your current history.</p>
+      <textarea id="ioImportText" class="form-control io-textarea mb-2" rows="6" spellcheck="false"></textarea>
+      <div class="d-flex flex-wrap gap-2 mb-2">
+        <button type="button" class="btn btn-outline-secondary btn-sm" id="ioPasteButton">
+          <span id="ioPasteLabel">Paste</span>
+        </button>
+        <label class="btn btn-outline-secondary btn-sm mb-0">
+          <span id="ioFileLabel">Load file…</span>
+          <input type="file" id="ioFileInput" accept="application/json,.json,.txt" hidden>
+        </label>
+      </div>
+      <div class="d-flex flex-wrap gap-2">
+        <button type="button" class="btn btn-success btn-sm" id="ioMergeButton">
+          <span id="ioMergeLabel">Merge</span>
+        </button>
+        <button type="button" class="btn btn-outline-danger btn-sm" id="ioReplaceButton">
+          <span id="ioReplaceLabel">Replace all</span>
+        </button>
+      </div>
+    </section>
+
+    <p id="ioStatus" class="small mb-0" role="status" aria-live="polite"></p>
+
+    <div class="d-flex justify-content-end mt-3">
+      <button type="button" class="btn btn-secondary btn-sm" data-io-close>
+        <span id="ioCloseLabel">Close</span>
+      </button>
+    </div>
+  </dialog>
 </body>
 </html>
 
@@ -1823,8 +2254,8 @@ MODIFIED: 06/16/2026 11:51:34
 
 ================================================================================
 FILE: langs-en.json
-SIZE: 1.43 KB
-MODIFIED: 06/16/2026 11:03:05
+SIZE: 2.86 KB
+MODIFIED: 06/16/2026 13:00:42
 ================================================================================
 
 {
@@ -1860,15 +2291,41 @@ MODIFIED: 06/16/2026 11:03:05
   "statusCompleted": "Completed",
   "statusStopped": "Stopped",
   "clearConfirm": "Clear all recorded history? This cannot be undone.",
-  "storageUnavailable": "History could not be saved — storage may be full or disabled. Results will be lost on refresh."
+  "storageUnavailable": "History could not be saved — storage may be full or disabled. Results will be lost on refresh.",
+  "storageTrimmed": "Storage was full — older results were removed so the latest ones could be saved.",
+  "storageFull": "Storage is full — the latest result could not be saved.",
+  "importExportLabel": "Import / export",
+  "ioModalTitle": "Import / export history",
+  "ioExportHeading": "Export",
+  "ioExportHelp": "Copy this text or download it as a file to back up your history.",
+  "ioCopyLabel": "Copy",
+  "ioDownloadLabel": "Download .json",
+  "ioImportHeading": "Import",
+  "ioImportHelp": "Paste exported history below, or load it from a file, then merge it with or replace your current history.",
+  "ioPasteLabel": "Paste",
+  "ioFileLabel": "Load file…",
+  "ioMergeLabel": "Merge",
+  "ioReplaceLabel": "Replace all",
+  "ioCloseLabel": "Close",
+  "ioPlaceholder": "Paste exported history JSON here…",
+  "ioCopySuccess": "Copied to clipboard.",
+  "ioCopyFail": "Couldn’t copy automatically — the text is selected, so press Ctrl/Cmd+C.",
+  "ioPasteFail": "Couldn’t read the clipboard. Paste manually with Ctrl/Cmd+V.",
+  "ioDownloaded": "Download started.",
+  "ioFileReadError": "Couldn’t read that file.",
+  "ioImportEmpty": "Nothing to import — paste your history first.",
+  "ioImportInvalid": "That doesn’t look like valid history data.",
+  "ioImportNone": "No records found to import.",
+  "ioImportReplaced": "Imported {count} record(s).",
+  "ioImportMerged": "Merged — history now has {count} record(s)."
 }
 
 
 
 ================================================================================
 FILE: langs-ko.json
-SIZE: 1.7 KB
-MODIFIED: 06/16/2026 11:03:17
+SIZE: 3.48 KB
+MODIFIED: 06/16/2026 13:00:51
 ================================================================================
 
 {
@@ -1904,7 +2361,33 @@ MODIFIED: 06/16/2026 11:03:17
   "statusCompleted": "완료됨",
   "statusStopped": "중지됨",
   "clearConfirm": "기록한 모든 테스트를 지울까요? 이 작업은 되돌릴 수 없습니다.",
-  "storageUnavailable": "기록을 저장하지 못했습니다 — 저장 공간이 가득 찼거나 사용할 수 없습니다. 새로고침하면 결과가 사라집니다."
+  "storageUnavailable": "기록을 저장하지 못했습니다 — 저장 공간이 가득 찼거나 사용할 수 없습니다. 새로고침하면 결과가 사라집니다.",
+  "storageTrimmed": "저장 공간이 가득 차서 최신 결과를 저장하기 위해 오래된 결과를 삭제했습니다.",
+  "storageFull": "저장 공간이 가득 찼습니다 — 최신 결과를 저장하지 못했습니다.",
+  "importExportLabel": "가져오기 / 내보내기",
+  "ioModalTitle": "기록 가져오기 / 내보내기",
+  "ioExportHeading": "내보내기",
+  "ioExportHelp": "이 텍스트를 복사하거나 파일로 내려받아 기록을 백업하세요.",
+  "ioCopyLabel": "복사",
+  "ioDownloadLabel": ".json 내려받기",
+  "ioImportHeading": "가져오기",
+  "ioImportHelp": "내보낸 기록을 아래에 붙여넣거나 파일에서 불러온 다음, 현재 기록과 병합하거나 현재 기록을 대체하세요.",
+  "ioPasteLabel": "붙여넣기",
+  "ioFileLabel": "파일 불러오기…",
+  "ioMergeLabel": "병합",
+  "ioReplaceLabel": "전체 대체",
+  "ioCloseLabel": "닫기",
+  "ioPlaceholder": "내보낸 기록 JSON을 여기에 붙여넣으세요…",
+  "ioCopySuccess": "클립보드에 복사했습니다.",
+  "ioCopyFail": "자동으로 복사하지 못했습니다 — 텍스트가 선택되어 있으니 Ctrl/Cmd+C를 누르세요.",
+  "ioPasteFail": "클립보드를 읽지 못했습니다. Ctrl/Cmd+V로 직접 붙여넣으세요.",
+  "ioDownloaded": "내려받기를 시작했습니다.",
+  "ioFileReadError": "파일을 읽지 못했습니다.",
+  "ioImportEmpty": "가져올 내용이 없습니다 — 먼저 기록을 붙여넣으세요.",
+  "ioImportInvalid": "올바른 기록 데이터가 아닌 것 같습니다.",
+  "ioImportNone": "가져올 기록을 찾지 못했습니다.",
+  "ioImportReplaced": "기록 {count}개를 가져왔습니다.",
+  "ioImportMerged": "병합 완료 — 이제 기록이 {count}개입니다."
 }
 
 
@@ -2012,7 +2495,7 @@ MODIFIED: 06/16/2026 09:36:28
 
 
 ===============================================================================
-EXPORT COMPLETED: 06/16/2026 12:38:44
+EXPORT COMPLETED: 06/16/2026 13:00:55
 Total Files Exported: 14
 Output File: D:\DEV\personal\data-waster\docs\llm\dump.txt
 ===============================================================================

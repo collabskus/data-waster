@@ -25,14 +25,30 @@
   }
 
   /**
+   * Report an unexpected error to Sentry if the SDK is present. Expected,
+   * by-design failures (e.g. the network errors that happen while wasting
+   * data) are intentionally NOT routed here. Telemetry must never throw.
+   */
+  function captureError(error, context) {
+    try {
+      if (window.Sentry && typeof window.Sentry.captureException === 'function') {
+        window.Sentry.captureException(error, context ? { extra: context } : undefined);
+      }
+    } catch {
+      /* never let telemetry break the app */
+    }
+  }
+
+  /**
    * Crash-safe localStorage wrapper using a two-phase (staging -> main) commit.
    *
    * Every value is wrapped with a checksum. A write first lands in a staging
    * slot and is read back to confirm it round-tripped; only then is it promoted
-   * to the main slot, and the staging slot is cleared. On read, a slot whose
-   * checksum does not match is treated as corrupt and skipped, so we always fall
-   * back to the last fully committed copy. This guarantees the stored history is
-   * never left half-written or unparseable.
+   * to the main slot, and the staging slot is cleared. If any step throws (for
+   * example, the quota is exceeded), the staging slot is rolled back so the
+   * last fully committed copy in the main slot is never disturbed. On read, a
+   * slot whose checksum does not match is treated as corrupt and skipped, so we
+   * always fall back to the last good copy.
    */
   class TwoPhaseStore {
     #mainKey;
@@ -126,15 +142,26 @@
     save(value) {
       const envelope = TwoPhaseStore.#wrap(value);
 
-      // Phase 1: write to staging and confirm it round-trips.
-      window.localStorage.setItem(this.#stagingKey, envelope);
-      if (window.localStorage.getItem(this.#stagingKey) !== envelope) {
-        throw new Error('Staging write could not be verified');
-      }
+      try {
+        // Phase 1: write to staging and confirm it round-trips.
+        window.localStorage.setItem(this.#stagingKey, envelope);
+        if (window.localStorage.getItem(this.#stagingKey) !== envelope) {
+          throw new Error('Staging write could not be verified');
+        }
 
-      // Phase 2: promote to main, then clear staging.
-      window.localStorage.setItem(this.#mainKey, envelope);
-      window.localStorage.removeItem(this.#stagingKey);
+        // Phase 2: promote to main, then clear staging.
+        window.localStorage.setItem(this.#mainKey, envelope);
+        window.localStorage.removeItem(this.#stagingKey);
+      } catch (error) {
+        // Roll back staging so a failed write never leaves a half-written copy.
+        // The main slot still holds the previous good commit.
+        try {
+          window.localStorage.removeItem(this.#stagingKey);
+        } catch {
+          /* ignore */
+        }
+        throw error;
+      }
     }
 
     clear() {
@@ -245,11 +272,47 @@
       this.clearHistoryButton = document.getElementById('clearHistoryButton');
       this.storageNoteElement = document.getElementById('storageNote');
 
+      // Import / export modal
+      this.importExportButton = document.getElementById('importExportButton');
+      this.ioModal = document.getElementById('ioModal');
+      this.ioExportText = document.getElementById('ioExportText');
+      this.ioImportText = document.getElementById('ioImportText');
+      this.ioCopyButton = document.getElementById('ioCopyButton');
+      this.ioDownloadButton = document.getElementById('ioDownloadButton');
+      this.ioPasteButton = document.getElementById('ioPasteButton');
+      this.ioFileInput = document.getElementById('ioFileInput');
+      this.ioReplaceButton = document.getElementById('ioReplaceButton');
+      this.ioMergeButton = document.getElementById('ioMergeButton');
+      this.ioStatus = document.getElementById('ioStatus');
+      this.ioCloseButtons = document.querySelectorAll('[data-io-close]');
+
       this.startButton.addEventListener('click', () => this.toggleOperation());
       this.threadCountInput.addEventListener('input', () => this.updateThreadValue());
       this.downloadOption.addEventListener('click', () => this.toggleDownloadOption());
       this.uploadOption.addEventListener('click', () => this.toggleUploadOption());
       this.clearHistoryButton.addEventListener('click', () => this.clearHistory());
+
+      if (this.importExportButton) {
+        this.importExportButton.addEventListener('click', () => this.openImportExport());
+      }
+      this.ioCloseButtons.forEach((btn) => btn.addEventListener('click', () => this.closeImportExport()));
+      if (this.ioModal) {
+        // Close when the backdrop (the dialog element itself) is clicked.
+        this.ioModal.addEventListener('click', (event) => {
+          if (event.target === this.ioModal) this.closeImportExport();
+        });
+      }
+      if (this.ioCopyButton) this.ioCopyButton.addEventListener('click', () => this.copyExport());
+      if (this.ioDownloadButton) this.ioDownloadButton.addEventListener('click', () => this.downloadExport());
+      if (this.ioPasteButton) this.ioPasteButton.addEventListener('click', () => this.pasteImport());
+      if (this.ioFileInput) {
+        this.ioFileInput.addEventListener('change', (event) => {
+          const file = event.target.files && event.target.files[0];
+          this.loadImportFromFile(file);
+        });
+      }
+      if (this.ioReplaceButton) this.ioReplaceButton.addEventListener('click', () => this.applyImport('replace'));
+      if (this.ioMergeButton) this.ioMergeButton.addEventListener('click', () => this.applyImport('merge'));
 
       this.#store = new TwoPhaseStore('data-waster:history');
       this.#history = this.#store.load([]);
@@ -285,6 +348,7 @@
           this.#lang = await fallbackResponse.json();
         } catch (e) {
           console.error('Could not load fallback language file:', e);
+          captureError(e, { where: 'loadLanguage' });
         }
       }
     }
@@ -307,7 +371,21 @@
         finishedLabel: 'finishedLabel',
         historyTitle: 'historyTitle',
         clearHistoryButton: 'clearHistoryLabel',
-        historyEmpty: 'historyEmpty'
+        historyEmpty: 'historyEmpty',
+        // Import / export modal
+        importExportLabel: 'importExportLabel',
+        ioModalTitle: 'ioModalTitle',
+        ioExportHeading: 'ioExportHeading',
+        ioExportHelp: 'ioExportHelp',
+        ioCopyLabel: 'ioCopyLabel',
+        ioDownloadLabel: 'ioDownloadLabel',
+        ioImportHeading: 'ioImportHeading',
+        ioImportHelp: 'ioImportHelp',
+        ioPasteLabel: 'ioPasteLabel',
+        ioFileLabel: 'ioFileLabel',
+        ioReplaceLabel: 'ioReplaceLabel',
+        ioMergeLabel: 'ioMergeLabel',
+        ioCloseLabel: 'ioCloseLabel'
       };
 
       Object.entries(elementsToTranslate).forEach(([key, id]) => {
@@ -316,6 +394,10 @@
           element.textContent = this.#lang[key];
         }
       });
+
+      if (this.ioImportText && this.#lang.ioPlaceholder) {
+        this.ioImportText.setAttribute('placeholder', this.#lang.ioPlaceholder);
+      }
 
       if (this.startButton && this.#lang.startButton && !this.#running) {
         this.startButton.textContent = this.#lang.startButton;
@@ -368,6 +450,7 @@
 
       if (!isInfiniteMode && (isNaN(this.#targetSize) || this.#targetSize < 0)) {
         this.statusMessage.textContent = this.#lang.invalidSizeError || 'Please enter a valid data size greater than 0 MB';
+        this.statusMessage.className = 'text-warning';
         return;
       }
 
@@ -435,7 +518,9 @@
     }
 
     startDownload() {
-      const threadsToUse = this.#isUploadMode ? Math.floor(this.#threadCount / 2) : this.#threadCount;
+      const threadsToUse = this.#isUploadMode
+        ? Math.max(1, Math.floor(this.#threadCount / 2))
+        : this.#threadCount;
 
       this.getFileSize().then(fileSize => {
         let sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
@@ -480,8 +565,7 @@
 
           const response = await fetch(url, {
             headers: {
-              'Range': `bytes=${start}-${end}`,
-              'Accept-Encoding': 'identity'
+              'Range': `bytes=${start}-${end}`
             },
             signal: controller.signal
           });
@@ -558,10 +642,7 @@
           const url = `${this.#downloadFile}?t=${Date.now()}-${Math.random()}`;
 
           const response = await fetch(url, {
-            signal: controller.signal,
-            headers: {
-              'Accept-Encoding': 'identity'
-            }
+            signal: controller.signal
           });
 
           this.#firstResponseReceived = true;
@@ -607,19 +688,19 @@
     }
 
     startUpload() {
-      const threadsToUse = this.#isDownloadMode ? Math.floor(this.#threadCount / 2) : this.#threadCount;
+      const threadsToUse = this.#isDownloadMode
+        ? Math.max(1, Math.floor(this.#threadCount / 2))
+        : this.#threadCount;
 
+      // Upload threads share the global byte counter and stop as soon as the
+      // target is reached (or run until stopped in infinite mode), so we simply
+      // start the threads — there is no meaningful per-thread size to assign.
       for (let i = 0; i < threadsToUse; i++) {
-        const sizePerThread = Math.ceil(this.#targetSize / threadsToUse);
-        const threadSize = Math.min(sizePerThread, this.#targetSize - (i * sizePerThread));
-
-        if (threadSize > 0) {
-          this.uploadChunk(i, threadSize);
-        }
+        this.uploadChunk(i);
       }
     }
 
-    async uploadChunk(threadId, size) {
+    async uploadChunk(threadId) {
       if (!this.#running) return;
 
       const controller = new AbortController();
@@ -645,30 +726,36 @@
           try {
             await fetch(url, {
               method: 'GET',
-              headers: {
-                'Content-Encoding': 'identity',
-                ...randomHeaders
-              },
+              headers: randomHeaders,
               signal: controller.signal
             });
-
-            this.#firstResponseReceived = true;
           } catch (fetchError) {
+            if (fetchError.name === 'AbortError') {
+              return;
+            }
             const errorMsg = fetchError.message || '';
             if (!(errorMsg.includes('CORS') ||
                   errorMsg.includes('NetworkError') ||
-                  errorMsg.includes('ERR_HTTP2_PROTOCOL_ERROR'))) {
+                  errorMsg.includes('ERR_HTTP2_PROTOCOL_ERROR') ||
+                  errorMsg.includes('Failed to fetch'))) {
               console.warn(`Upload error (continuing anyway): ${errorMsg}`);
             }
-
-            this.#firstResponseReceived = true;
           }
 
-          this.#bytesUploaded += totalTransferSize;
+          this.#firstResponseReceived = true;
+
+          // Count only up to the remaining target so the total lands exactly on
+          // it (infinite mode keeps counting every byte). This is what stops an
+          // upload-only run from overshooting and never finishing.
+          const bytesToCount = this.#targetSize === 0
+            ? totalTransferSize
+            : Math.min(totalTransferSize, Math.max(0, this.#targetSize - (this.#bytesDownloaded + this.#bytesUploaded)));
+
+          this.#bytesUploaded += bytesToCount;
 
           if (this.isComplete()) {
             this.completeOperation();
-            break;
+            return;
           }
         } catch (error) {
           if (error.name === 'AbortError') {
@@ -676,6 +763,7 @@
           }
 
           console.warn(`Error in upload thread ${threadId}: ${error.message}`);
+          captureError(error, { where: 'uploadChunk', threadId });
         }
 
         if (this.#running && !this.isComplete()) {
@@ -700,9 +788,7 @@
 
     isComplete() {
       if (this.#targetSize === 0) return false;
-
-      const totalBytes = this.#bytesDownloaded + this.#bytesUploaded;
-      return Math.abs(totalBytes - this.#targetSize) < 1;
+      return (this.#bytesDownloaded + this.#bytesUploaded) >= this.#targetSize;
     }
 
     completeOperation() {
@@ -884,17 +970,63 @@
       this.renderHistory();
     }
 
+    // Detect "storage is full" failures across browsers.
+    static #isQuotaError(error) {
+      if (!error) return false;
+      if (typeof DOMException !== 'undefined' && error instanceof DOMException) {
+        return error.name === 'QuotaExceededError' ||
+               error.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+               error.code === 22 ||
+               error.code === 1014;
+      }
+      return /quota/i.test(error.name || '') || /quota/i.test(error.message || '');
+    }
+
+    #setStorageNote(message) {
+      if (this.storageNoteElement) this.storageNoteElement.textContent = message || '';
+    }
+
     persistHistory() {
       try {
         this.#store.save(this.#history);
-        if (this.storageNoteElement) this.storageNoteElement.textContent = '';
+        this.#setStorageNote('');
+        return;
       } catch (error) {
-        console.warn('Could not save test history:', error);
-        if (this.storageNoteElement) {
-          this.storageNoteElement.textContent = this.#lang.storageUnavailable ||
-            'History could not be saved — storage may be full or disabled. Results will be lost on refresh.';
+        if (!DataWaster.#isQuotaError(error)) {
+          console.warn('Could not save test history:', error);
+          captureError(error, { where: 'persistHistory' });
+          this.#setStorageNote(this.#lang.storageUnavailable ||
+            'History could not be saved — storage may be full or disabled. Results will be lost on refresh.');
+          return;
         }
       }
+
+      // Storage is full: drop the oldest records (kept at the tail) and retry,
+      // so at least the most recent results are preserved.
+      while (this.#history.length > 0) {
+        this.#history.pop();
+        try {
+          this.#store.save(this.#history);
+          this.#setStorageNote(this.#history.length > 0
+            ? (this.#lang.storageTrimmed ||
+                'Storage was full — older results were removed so the latest ones could be saved.')
+            : (this.#lang.storageFull ||
+                'Storage is full — the latest result could not be saved.'));
+          return;
+        } catch (error) {
+          if (!DataWaster.#isQuotaError(error)) {
+            console.warn('Could not save test history:', error);
+            captureError(error, { where: 'persistHistory:trim' });
+            this.#setStorageNote(this.#lang.storageUnavailable ||
+              'History could not be saved — storage may be full or disabled. Results will be lost on refresh.');
+            return;
+          }
+          // Still over quota: keep trimming.
+        }
+      }
+
+      this.#setStorageNote(this.#lang.storageFull ||
+        'Storage is full — the latest result could not be saved.');
     }
 
     clearHistory() {
@@ -905,7 +1037,7 @@
 
       this.#history = [];
       this.#store.clear();
-      if (this.storageNoteElement) this.storageNoteElement.textContent = '';
+      this.#setStorageNote('');
       this.renderHistory();
     }
 
@@ -1007,6 +1139,204 @@
           el('div', { class: 'fw-semibold text-truncate', text: value, attrs: { title: value } })
         ]
       });
+    }
+
+    // ── Import / export ────────────────────────────────────────────────────
+
+    #exportPayload() {
+      return {
+        format: 'data-waster-history',
+        version: 1,
+        exportedAt: Date.now(),
+        count: this.#history.length,
+        records: this.#history
+      };
+    }
+
+    exportHistoryText() {
+      return JSON.stringify(this.#exportPayload(), null, 2);
+    }
+
+    setIoStatus(message, kind) {
+      if (!this.ioStatus) return;
+      this.ioStatus.textContent = message || '';
+      const tone = kind === 'success'
+        ? 'text-success'
+        : kind === 'warning'
+          ? 'text-warning'
+          : 'text-body-secondary';
+      this.ioStatus.className = message ? `small mb-0 ${tone}` : 'small mb-0';
+    }
+
+    openImportExport() {
+      if (!this.ioModal) return;
+
+      if (this.ioExportText) this.ioExportText.value = this.exportHistoryText();
+      if (this.ioImportText) this.ioImportText.value = '';
+      if (this.ioFileInput) this.ioFileInput.value = '';
+      this.setIoStatus('');
+
+      if (typeof this.ioModal.showModal === 'function') {
+        this.ioModal.showModal();
+      } else {
+        this.ioModal.setAttribute('open', '');
+      }
+    }
+
+    closeImportExport() {
+      if (!this.ioModal) return;
+      if (typeof this.ioModal.close === 'function') {
+        this.ioModal.close();
+      } else {
+        this.ioModal.removeAttribute('open');
+      }
+    }
+
+    async copyExport() {
+      if (!this.ioExportText) return;
+      const text = this.ioExportText.value;
+      try {
+        await navigator.clipboard.writeText(text);
+        this.setIoStatus(this.#lang.ioCopySuccess || 'Copied to clipboard.', 'success');
+      } catch {
+        // Clipboard write can be blocked; select the text so it can be copied by hand.
+        this.ioExportText.focus();
+        this.ioExportText.select();
+        this.setIoStatus(this.#lang.ioCopyFail || 'Press Ctrl/Cmd+C to copy the selected text.', 'warning');
+      }
+    }
+
+    downloadExport() {
+      if (!this.ioExportText) return;
+      const text = this.ioExportText.value;
+      const blob = new Blob([text], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `data-waster-history-${stamp}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      this.setIoStatus(this.#lang.ioDownloaded || 'Download started.', 'success');
+    }
+
+    async pasteImport() {
+      if (!this.ioImportText) return;
+      try {
+        const text = await navigator.clipboard.readText();
+        this.ioImportText.value = text;
+        this.setIoStatus('');
+      } catch {
+        // readText is not available in every browser (e.g. Firefox blocks it).
+        this.ioImportText.focus();
+        this.setIoStatus(this.#lang.ioPasteFail ||
+          'Couldn’t read the clipboard. Paste manually with Ctrl/Cmd+V.', 'warning');
+      }
+    }
+
+    async loadImportFromFile(file) {
+      if (!file || !this.ioImportText) return;
+      try {
+        this.ioImportText.value = await file.text();
+        this.setIoStatus('');
+      } catch {
+        this.setIoStatus(this.#lang.ioFileReadError || 'Couldn’t read that file.', 'warning');
+      }
+    }
+
+    // Coerce an arbitrary parsed object into a clean, known-shape record.
+    normalizeRecord(raw) {
+      const num = (value) => {
+        const n = Number(value);
+        return Number.isFinite(n) ? n : 0;
+      };
+
+      return {
+        startedAt: num(raw.startedAt) || Date.now(),
+        endedAt: num(raw.endedAt),
+        durationMs: Math.max(0, num(raw.durationMs)),
+        download: Boolean(raw.download),
+        upload: Boolean(raw.upload),
+        infinite: Boolean(raw.infinite),
+        targetMB: num(raw.targetMB),
+        totalMB: num(raw.totalMB),
+        downloadedMB: num(raw.downloadedMB),
+        uploadedMB: num(raw.uploadedMB),
+        avgSpeedMBps: num(raw.avgSpeedMBps),
+        threads: num(raw.threads),
+        completed: Boolean(raw.completed)
+      };
+    }
+
+    parseImportRecords(text) {
+      const data = JSON.parse(text); // may throw — caller handles it
+
+      let rawRecords;
+      if (Array.isArray(data)) {
+        rawRecords = data;
+      } else if (data && Array.isArray(data.records)) {
+        rawRecords = data.records;
+      } else if (data && typeof data === 'object') {
+        rawRecords = [data]; // a single record object
+      } else {
+        throw new Error('Unrecognized history format');
+      }
+
+      return rawRecords
+        .filter((item) => item && typeof item === 'object')
+        .map((item) => this.normalizeRecord(item));
+    }
+
+    applyImport(mode) {
+      if (!this.ioImportText) return;
+
+      const text = (this.ioImportText.value || '').trim();
+      if (!text) {
+        this.setIoStatus(this.#lang.ioImportEmpty || 'Nothing to import — paste your history first.', 'warning');
+        return;
+      }
+
+      let records;
+      try {
+        records = this.parseImportRecords(text);
+      } catch {
+        this.setIoStatus(this.#lang.ioImportInvalid || 'That doesn’t look like valid history data.', 'warning');
+        return;
+      }
+
+      if (records.length === 0) {
+        this.setIoStatus(this.#lang.ioImportNone || 'No records found to import.', 'warning');
+        return;
+      }
+
+      if (mode === 'merge') {
+        const seen = new Set();
+        const deduped = [];
+        for (const record of this.#history.concat(records)) {
+          const key = `${record.startedAt}|${record.endedAt}|${record.totalMB}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          deduped.push(record);
+        }
+        deduped.sort((a, b) => b.startedAt - a.startedAt);
+        this.#history = deduped.slice(0, this.#maxRecords);
+      } else {
+        const sorted = records.slice().sort((a, b) => b.startedAt - a.startedAt);
+        this.#history = sorted.slice(0, this.#maxRecords);
+      }
+
+      this.persistHistory();
+      this.renderHistory();
+
+      const count = this.#history.length;
+      const template = mode === 'merge'
+        ? (this.#lang.ioImportMerged || 'Merged — history now has {count} record(s).')
+        : (this.#lang.ioImportReplaced || 'Imported {count} record(s).');
+      this.setIoStatus(template.replace('{count}', String(count)), 'success');
     }
 
     formatDuration(ms) {

@@ -35,6 +35,24 @@
       media.addEventListener('change', apply);
     })();
   </script>
+
+  <!--
+    Sentry configuration. This MUST be defined before the loader script below.
+    When window.sentryOnLoad exists, the loader skips its automatic init and
+    runs this callback instead, so we get to set our own options. The DSN is
+    injected by the loader, so there is no need to pass it to Sentry.init().
+  -->
+  <script>
+    window.sentryOnLoad = function () {
+      Sentry.init({
+        environment: (location.hostname === 'localhost' || location.hostname === '127.0.0.1')
+          ? 'development'
+          : 'production',
+        tracesSampleRate: 0.1,
+        sendDefaultPii: false
+      });
+    };
+  </script>
   <script
       src="https://js.sentry-cdn.com/24cfe0a4c8ff685c534cab90bcd9e7eb.min.js"
       crossorigin="anonymous">
@@ -86,6 +104,30 @@
       #uploadProgress {
         transition: none;
       }
+    }
+
+    /* Import / export dialog. Themed with Bootstrap CSS variables so it
+       follows the active light/dark colour mode. */
+    .io-modal {
+      width: min(680px, 92vw);
+      max-height: 85vh;
+      overflow-y: auto;
+      padding: 1.25rem;
+      color: var(--bs-body-color);
+      background-color: var(--bs-body-bg);
+      border: 1px solid var(--bs-border-color);
+      border-radius: 0.5rem;
+      box-shadow: 0 1rem 3rem rgba(0, 0, 0, 0.3);
+    }
+    .io-modal::backdrop {
+      background: rgba(0, 0, 0, 0.5);
+    }
+    /* Override the right-aligned .form-control rule above for the JSON
+       text areas, which read far better left-aligned and monospaced. */
+    .io-textarea {
+      text-align: left;
+      font-family: var(--bs-font-monospace);
+      font-size: 0.85rem;
     }
   </style>
 
@@ -238,9 +280,14 @@
           <span id="historyTitle">Test history</span>
           <span class="badge text-bg-secondary align-middle" id="historyCount">0</span>
         </h2>
-        <button type="button" class="btn btn-outline-danger btn-sm" id="clearHistoryButton">
-          <span id="clearHistoryLabel">Clear history</span>
-        </button>
+        <div class="d-flex gap-2">
+          <button type="button" class="btn btn-outline-secondary btn-sm" id="importExportButton">
+            <span id="importExportLabel">Import / export</span>
+          </button>
+          <button type="button" class="btn btn-outline-danger btn-sm" id="clearHistoryButton">
+            <span id="clearHistoryLabel">Clear history</span>
+          </button>
+        </div>
       </div>
       <p class="text-body-secondary mb-0" id="historyEmpty">No tests recorded yet. Run a test to see results here.</p>
       <div class="row row-cols-1 row-cols-sm-2 row-cols-lg-3 g-3" id="historyContainer"></div>
@@ -251,5 +298,59 @@
       Created &amp; maintained by HLETRD
     </footer>
   </div>
+
+  <!-- Import / export history. Uses the native <dialog> element so no extra
+       JavaScript library is needed; app.js drives showModal()/close(). -->
+  <dialog id="ioModal" class="io-modal" aria-labelledby="ioModalTitle">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+      <h3 class="h5 mb-0" id="ioModalTitle">Import / export history</h3>
+      <button type="button" class="btn-close" aria-label="Close" data-io-close></button>
+    </div>
+
+    <section class="mb-4">
+      <h4 class="h6" id="ioExportHeading">Export</h4>
+      <p class="small text-body-secondary" id="ioExportHelp">Copy this text or download it as a file to back up your history.</p>
+      <textarea id="ioExportText" class="form-control io-textarea mb-2" rows="6" readonly spellcheck="false"></textarea>
+      <div class="d-flex flex-wrap gap-2">
+        <button type="button" class="btn btn-primary btn-sm" id="ioCopyButton">
+          <span id="ioCopyLabel">Copy</span>
+        </button>
+        <button type="button" class="btn btn-outline-primary btn-sm" id="ioDownloadButton">
+          <span id="ioDownloadLabel">Download .json</span>
+        </button>
+      </div>
+    </section>
+
+    <section class="mb-3">
+      <h4 class="h6" id="ioImportHeading">Import</h4>
+      <p class="small text-body-secondary" id="ioImportHelp">Paste exported history below, or load it from a file, then merge it with or replace your current history.</p>
+      <textarea id="ioImportText" class="form-control io-textarea mb-2" rows="6" spellcheck="false"></textarea>
+      <div class="d-flex flex-wrap gap-2 mb-2">
+        <button type="button" class="btn btn-outline-secondary btn-sm" id="ioPasteButton">
+          <span id="ioPasteLabel">Paste</span>
+        </button>
+        <label class="btn btn-outline-secondary btn-sm mb-0">
+          <span id="ioFileLabel">Load file…</span>
+          <input type="file" id="ioFileInput" accept="application/json,.json,.txt" hidden>
+        </label>
+      </div>
+      <div class="d-flex flex-wrap gap-2">
+        <button type="button" class="btn btn-success btn-sm" id="ioMergeButton">
+          <span id="ioMergeLabel">Merge</span>
+        </button>
+        <button type="button" class="btn btn-outline-danger btn-sm" id="ioReplaceButton">
+          <span id="ioReplaceLabel">Replace all</span>
+        </button>
+      </div>
+    </section>
+
+    <p id="ioStatus" class="small mb-0" role="status" aria-live="polite"></p>
+
+    <div class="d-flex justify-content-end mt-3">
+      <button type="button" class="btn btn-secondary btn-sm" data-io-close>
+        <span id="ioCloseLabel">Close</span>
+      </button>
+    </div>
+  </dialog>
 </body>
 </html>
